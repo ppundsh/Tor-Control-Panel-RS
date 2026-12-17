@@ -27,25 +27,32 @@ Windows 版的 Tor Expert Bundle 控制程式：啟動與管理 Tor，檢視連�
 - **更新**：檢查 Tor 與本程式的新版本；程式更新預設不自動檢查，只經由 Tor 下載，並須通過簽章驗證才會安裝（見 [docs/updates.zh-TW.md](docs/updates.zh-TW.md)）。
 - **介面語言**：繁體中文與英文；可在 `Data\Translations\` 加入其他語言。
 
-## 目錄配置建議
+## 安裝
 
-將 Tor Expert Bundle 放置於 `TorControlPanel-RS.exe` 同層目錄：
+1. 從 [Releases](https://github.com/ppundsh/Tor-Control-Panel-RS/releases) 下載 `TorControlPanel-RS-<版本>-x64.zip`（程式、說明與移除腳本），解壓縮到目前使用者可寫入的資料夾（不要放在 Program Files）。
+2. 從 Tor Project 的 [Tor 下載頁](https://www.torproject.org/download/tor/) 下載 Windows（x86_64）版的 **Tor Expert Bundle**（`.tar.gz`）。
+3. 解壓縮（Windows 11 可直接在檔案總管中解壓縮，或執行 `tar -xzf <檔名>.tar.gz`），然後：
+   - 壓縮檔中 `tor\` 資料夾的所有內容（`tor.exe` 與 `pluggable_transports\`）放到程式旁的 `Tor\` 資料夾；
+   - 壓縮檔中 `data\` 資料夾的 `geoip` 與 `geoip6` 放到程式旁的 `Data\` 資料夾。
+4. 執行 `TorControlPanel-RS.exe`。第一次執行時會在 `Data\User\` 建立設定檔。
+
+完成後的資料夾：
 
 ```text
 Tor-control-panel-rs/
 ├── TorControlPanel-RS.exe
 ├── Tor/
 │   ├── tor.exe
-│   └── Pluggable_Transports/
-│       ├── lyrebird.exe
-│       └── conjure-client.exe
+│   └── pluggable_transports/   # lyrebird.exe、conjure-client.exe 等
 └── Data/
     ├── geoip
     ├── geoip6
-    └── User/                  # 程式自動建立之設定檔目錄（settings.toml, torrc, tor_data/, window.ron）
+    └── User/                   # 第一次執行時建立
 ```
 
-程式的所有資料都只存放在自己的 `Data\` 資料夾中，不會寫入 `%APPDATA%`、暫存資料夾或登錄檔；唯一的例外是您開啟「開機時自動啟動」時寫入的啟動項目。請將程式放在目前使用者可寫入的資料夾（不要放在 Program Files）。
+沒有 `geoip`／`geoip6` 時 Tor 仍可連線，但無法依國家選擇或排除節點。
+
+程式的所有資料都只存放在自己的 `Data\` 資料夾中，不會寫入 `%APPDATA%`、暫存資料夾或登錄檔；唯一的例外是您開啟「開機時自動啟動」時寫入的啟動項目。
 
 ## 移除
 

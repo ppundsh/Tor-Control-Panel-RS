@@ -29,25 +29,32 @@ The interface is shown in Traditional Chinese; English is available in the setti
 - **Updates**: checks for new versions of Tor and of this program; program updates are not checked automatically by default, are downloaded only through Tor, and are installed only after their signatures are verified (see [docs/updates.zh-TW.md](docs/updates.zh-TW.md), in Chinese).
 - **Languages**: Traditional Chinese and English; other languages can be added in `Data\Translations\`.
 
-## Directory Layout
+## Installation
 
-Place the Tor Expert Bundle next to `TorControlPanel-RS.exe`:
+1. Download `TorControlPanel-RS-<version>-x64.zip` (the program, this README and the uninstall script) from [Releases](https://github.com/ppundsh/Tor-Control-Panel-RS/releases) and extract it to a folder you can write to (not Program Files).
+2. Download the **Tor Expert Bundle** for Windows (x86_64, `.tar.gz`) from the Tor Project's [Tor download page](https://www.torproject.org/download/tor/).
+3. Extract it (Windows 11 File Explorer can open it, or run `tar -xzf <file>.tar.gz`), then:
+   - put everything in the archive's `tor\` folder (`tor.exe` and `pluggable_transports\`) in a `Tor\` folder next to the program;
+   - put `geoip` and `geoip6` from the archive's `data\` folder in a `Data\` folder next to the program.
+4. Run `TorControlPanel-RS.exe`. The first run creates the profile in `Data\User\`.
+
+The folder then looks like this:
 
 ```text
 Tor-control-panel-rs/
 ├── TorControlPanel-RS.exe
 ├── Tor/
 │   ├── tor.exe
-│   └── Pluggable_Transports/
-│       ├── lyrebird.exe
-│       └── conjure-client.exe
+│   └── pluggable_transports/   # lyrebird.exe, conjure-client.exe, ...
 └── Data/
     ├── geoip
     ├── geoip6
-    └── User/                  # Auto-created profile directory (settings.toml, torrc, tor_data/, window.ron)
+    └── User/                   # created on the first run
 ```
 
-Everything the program keeps stays in its own `Data\` folder: it writes nothing to `%APPDATA%`, the temp folder or the registry, except the "Start with Windows" entry when you turn that on. Put the program in a folder you can write to (not Program Files).
+Without `geoip` / `geoip6`, Tor still connects, but relays cannot be chosen or excluded by country.
+
+Everything the program keeps stays in its own `Data\` folder: it writes nothing to `%APPDATA%`, the temp folder or the registry, except the "Start with Windows" entry when you turn that on.
 
 ## Uninstall
 
