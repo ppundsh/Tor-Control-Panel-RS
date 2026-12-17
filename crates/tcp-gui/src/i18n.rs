@@ -37,7 +37,6 @@ pub struct Texts {
     pub lbl_country: &'static str,
     pub lbl_filter: &'static str,
     pub lbl_sort: &'static str,
-    pub lbl_search: &'static str,
 
     // Status page
     pub status_connected: &'static str,
@@ -441,7 +440,6 @@ pub fn get_texts(lang: Language) -> Texts {
             lbl_country: "國家:",
             lbl_filter: "篩選:",
             lbl_sort: "排序:",
-            lbl_search: "搜尋:",
 
             status_connected: "已連線至 Tor 網路",
             status_connecting: "連線中",
@@ -831,7 +829,6 @@ pub fn get_texts(lang: Language) -> Texts {
             lbl_country: "Country:",
             lbl_filter: "Filter:",
             lbl_sort: "Sort:",
-            lbl_search: "Search:",
 
             status_connected: "Connected to Tor Network",
             status_connecting: "Connecting",
@@ -1315,7 +1312,6 @@ impl Texts {
             "lbl_country" => self.lbl_country = value,
             "lbl_filter" => self.lbl_filter = value,
             "lbl_sort" => self.lbl_sort = value,
-            "lbl_search" => self.lbl_search = value,
             "status_connected" => self.status_connected = value,
             "status_connecting" => self.status_connecting = value,
             "status_stopped" => self.status_stopped = value,
@@ -1699,7 +1695,6 @@ impl Texts {
             ("lbl_country", self.lbl_country),
             ("lbl_filter", self.lbl_filter),
             ("lbl_sort", self.lbl_sort),
-            ("lbl_search", self.lbl_search),
             ("status_connected", self.status_connected),
             ("status_connecting", self.status_connecting),
             ("status_stopped", self.status_stopped),

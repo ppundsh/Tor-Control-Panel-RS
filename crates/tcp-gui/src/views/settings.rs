@@ -4859,15 +4859,6 @@ pub(crate) fn render_country_table(
                 ui.ctx().data_mut(|d| d.insert_temp(grp_id, grp));
             }
             ui.add_space(10.0);
-            row_label(ui, palette, t.lbl_search);
-            ui.allocate_ui_with_layout(
-                egui::vec2(128.0, 28.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.add(egui::TextEdit::singleline(filter_search).desired_width(120.0));
-                },
-            );
-            ui.add_space(10.0);
             // Country weights: a switch that adds the weight columns to the table. Without
             // the relay data it is greyed out and asks for the download.
             let state = crate::views::monitor::onionoo_state(ui.ctx());

@@ -1,0 +1,107 @@
+//! A window without a caption (the panel draws its own title bar) is maximized by
+//! Windows over the whole monitor, taskbar included. Its `WM_GETMINMAXINFO` is answered
+//! here with the monitor's work area instead, the way a captioned window is maximized.
+
+/// Rectangle as `(left, top, right, bottom)` in screen pixels.
+pub type Rect = (i32, i32, i32, i32);
+
+/// Position (relative to the monitor) and size of a maximized window: the work area
+/// of the monitor (the screen without the taskbar and docked bars).
+pub fn maximized_bounds(monitor: Rect, work: Rect) -> ((i32, i32), (i32, i32)) {
+    let clamp = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let d = |a: i32, b: i32| i64::from(a) - i64::from(b);
+    let pos = (clamp(d(work.0, monitor.0)), clamp(d(work.1, monitor.1)));
+    let size = (clamp(d(work.2, work.0).max(0)), clamp(d(work.3, work.1).max(0)));
+    (pos, size)
+}
+
+/// Makes `hwnd` (the main window) maximize to the work area of its monitor. Safe to
+/// call every frame: the handler is installed once per window.
+pub fn keep_in_work_area(hwnd_raw: isize) {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::SetWindowSubclass;
+    static INSTALLED: AtomicIsize = AtomicIsize::new(0);
+    if hwnd_raw == 0 || INSTALLED.load(Ordering::Acquire) == hwnd_raw {
+        return;
+    }
+    // SAFETY: `hwnd_raw` is this process's main window; the handler keeps no data and
+    // passes every message on.
+    let ok = unsafe { SetWindowSubclass(HWND(hwnd_raw as *mut core::ffi::c_void), Some(handler), SUBCLASS_ID, 0) };
+    if ok.as_bool() {
+        INSTALLED.store(hwnd_raw, Ordering::Release);
+        // Already maximized (restored from the last session): fit it now.
+        // SAFETY: as above; only the window's own position and size are set.
+        unsafe { fit_if_maximized(HWND(hwnd_raw as *mut core::ffi::c_void)) };
+    }
+}
+
+unsafe fn fit_if_maximized(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::WindowsAndMessaging::{IsZoomed, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
+    if !IsZoomed(hwnd).as_bool() {
+        return;
+    }
+    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if GetMonitorInfoW(mon, &mut info).as_bool() {
+        let w = info.rcWork;
+        let _ = SetWindowPos(hwnd, None, w.left, w.top, w.right - w.left, w.bottom - w.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+const SUBCLASS_ID: usize = 0x5443_504d; // "TCPM"
+
+unsafe extern "system" fn handler(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+    _id: usize,
+    _data: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::Shell::DefSubclassProc;
+    use windows::Win32::UI::WindowsAndMessaging::{MINMAXINFO, WM_GETMINMAXINFO};
+    // The default handling first (it sets the minimum size), then the maximized bounds.
+    let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+    if msg == WM_GETMINMAXINFO && lparam.0 != 0 {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(mon, &mut info).as_bool() {
+            let r = |x: windows::Win32::Foundation::RECT| (x.left, x.top, x.right, x.bottom);
+            let ((x, y), (w, h)) = maximized_bounds(r(info.rcMonitor), r(info.rcWork));
+            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+            mmi.ptMaxPosition.x = x;
+            mmi.ptMaxPosition.y = y;
+            mmi.ptMaxSize.x = w;
+            mmi.ptMaxSize.y = h;
+        }
+    }
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::maximized_bounds;
+
+    #[test]
+    fn a_maximized_window_fills_the_work_area_only() {
+        // 1920x1080 with a 48 px taskbar at the bottom.
+        assert_eq!(maximized_bounds((0, 0, 1920, 1080), (0, 0, 1920, 1032)), ((0, 0), (1920, 1032)));
+        // Taskbar on the left.
+        assert_eq!(maximized_bounds((0, 0, 1920, 1080), (60, 0, 1920, 1080)), ((60, 0), (1860, 1080)));
+        // A second monitor left of the first: positions are relative to its own origin.
+        assert_eq!(maximized_bounds((-2560, 0, 0, 1440), (-2560, 0, 0, 1392)), ((0, 0), (2560, 1392)));
+        // Taskbar at the top of a monitor below the first one.
+        assert_eq!(maximized_bounds((0, 1080, 1920, 2160), (0, 1128, 1920, 2160)), ((0, 48), (1920, 1032)));
+    }
+
+    #[test]
+    fn odd_rectangles_never_give_a_negative_size() {
+        let (_, (w, h)) = maximized_bounds((0, 0, 100, 100), (50, 50, 10, 10));
+        assert!(w >= 0 && h >= 0);
+        let (_, (w, h)) = maximized_bounds((i32::MIN, i32::MIN, i32::MAX, i32::MAX), (i32::MIN, 0, i32::MAX, 0));
+        assert!(w >= 0 && h >= 0);
+    }
+}

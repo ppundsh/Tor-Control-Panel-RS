@@ -2978,26 +2978,7 @@ impl TcpApp {
             let is_firefox = p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("firefox.exe"));
             return (is_firefox && p.is_file()).then_some(p);
         }
-        let mut c: Vec<PathBuf> = Vec::new();
-        for var in ["USERPROFILE", "OneDrive"] {
-            if let Ok(base) = std::env::var(var) {
-                let b = PathBuf::from(base);
-                c.push(b.join("Desktop").join("Tor Browser"));
-                c.push(b.join("OneDrive").join("Desktop").join("Tor Browser"));
-                c.push(b.join("Downloads").join("Tor Browser"));
-            }
-        }
-        for var in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
-            if let Ok(base) = std::env::var(var) {
-                c.push(PathBuf::from(base).join("Tor Browser"));
-            }
-        }
-        if let Some(parent) = self.exe_dir.parent() {
-            c.push(parent.join("Tor Browser"));
-        }
-        c.into_iter()
-            .map(|d| d.join("Browser").join("firefox.exe"))
-            .find(|p| p.is_file())
+        tor_browser_candidates(&|v| std::env::var(v).ok(), &self.exe_dir).into_iter().find(|p| p.is_file())
     }
 
     /// Opens the entry at `idx`: its .onion address when it has one (unless opened outside
@@ -6550,7 +6531,7 @@ impl TcpApp {
     }
 
     /// The title bar's search field for the current page: the log filter, the address
-    /// book search, or "find a setting". Esc clears it.
+    /// book, circuit, relay or country search, or "find a setting". Esc clears it.
     fn title_search_field(&mut self, ui: &mut egui::Ui, palette: &FluentPalette, hint: &str, width: f32) -> egui::Response {
         let bm_id = egui::Id::new("bookmark_search");
         let mut bm = String::new();
@@ -6558,6 +6539,7 @@ impl TcpApp {
             NavPage::Log => &mut self.log_filter,
             NavPage::Circuits => &mut self.circuit_search,
             NavPage::Relays => &mut self.relay_search,
+            NavPage::NodeSelection => &mut self.filter_search,
             NavPage::Bookmarks => {
                 bm = ui.ctx().data(|d| d.get_temp::<String>(bm_id)).unwrap_or_default();
                 &mut bm
@@ -6964,6 +6946,7 @@ impl eframe::App for TcpApp {
         }
         if let Some(hwnd) = self.hwnd_raw {
             crate::platform::window::ensure_borderless_window_style(hwnd);
+            crate::platform::window::keep_maximized_in_work_area(hwnd);
         }
         // On screen but not focused: the data still refreshes, just less often.
         let focused = ctx.input(|i| i.focused);
@@ -7052,12 +7035,14 @@ impl eframe::App for TcpApp {
                         }
                     };
                     // Pages with a search field in the title bar (centred in the window, like
-                    // Task Manager): the log, the address book and "find a setting".
+                    // Task Manager): the log, the address book, circuits, relays, the
+                    // countries of the relay selection strategy and "find a setting".
                     let search_hint = match self.active_page {
                         NavPage::Log => Some(crate::i18n::tr("titlebar.search_log")),
                         NavPage::Bookmarks => Some(crate::i18n::tr("titlebar.search_bookmarks")),
                         NavPage::Circuits => Some(crate::i18n::tr("titlebar.search_circuits")),
                         NavPage::Relays => Some(crate::i18n::tr("titlebar.search_relays")),
+                        NavPage::NodeSelection => Some(crate::i18n::tr("titlebar.search_countries")),
                         NavPage::General | NavPage::Network | NavPage::Bridges => {
                             Some(crate::i18n::tr("titlebar.search_settings"))
                         }
@@ -8792,6 +8777,91 @@ fn resolve_tor_dir(exe_dir: &Path) -> PathBuf {
         return sub;
     }
     exe_dir.to_path_buf()
+}
+
+/// Usual places of Tor Browser's firefox.exe, in the order they are tried. `env` reads
+/// an environment variable; `exe_dir` is this program's folder.
+fn tor_browser_candidates(env: &dyn Fn(&str) -> Option<String>, exe_dir: &Path) -> Vec<PathBuf> {
+    // Only local, absolute folders (no network share from a variable).
+    let base = |v: &str| {
+        let p = PathBuf::from(env(v)?.trim());
+        (p.is_absolute() && tcp_core::sanitize::validate_safe_local_path(&p, false).is_ok()).then_some(p)
+    };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for var in ["USERPROFILE", "OneDrive"] {
+        if let Some(b) = base(var) {
+            dirs.push(b.join("Desktop").join("Tor Browser"));
+            dirs.push(b.join("OneDrive").join("Desktop").join("Tor Browser"));
+            dirs.push(b.join("Downloads").join("Tor Browser"));
+        }
+    }
+    for var in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(b) = base(var) {
+            dirs.push(b.join("Tor Browser"));
+        }
+    }
+    if let Some(parent) = exe_dir.parent() {
+        dirs.push(parent.join("Tor Browser"));
+    }
+    // Chocolatey's `tor-browser` package: in its own folder, in the default one, and in
+    // the one UniGetUI keeps for the user.
+    let mut choco: Vec<PathBuf> = Vec::new();
+    choco.extend(base("ChocolateyInstall"));
+    choco.extend(base("ProgramData").map(|b| b.join("chocolatey")));
+    choco.extend(base("LOCALAPPDATA").map(|b| b.join("UniGetUI").join("Chocolatey")));
+    for root in choco {
+        let d = root.join("lib").join("tor-browser").join("tools").join("tor-browser");
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    dirs.into_iter().map(|d| d.join("Browser").join("firefox.exe")).collect()
+}
+
+#[cfg(test)]
+mod tor_browser_path_tests {
+    use super::tor_browser_candidates;
+    use std::path::{Path, PathBuf};
+
+    fn env(v: &str) -> Option<String> {
+        match v {
+            "USERPROFILE" => Some(r"C:\Users\u".into()),
+            "LOCALAPPDATA" => Some(r"C:\Users\u\AppData\Local".into()),
+            "ProgramFiles" => Some(r"C:\Program Files".into()),
+            "ProgramData" => Some(r"C:\ProgramData".into()),
+            "ChocolateyInstall" => Some(r"D:\choco".into()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn usual_installs_and_chocolatey_are_tried() {
+        let c = tor_browser_candidates(&env, Path::new(r"D:\Apps\Panel"));
+        let has = |p: &str| c.contains(&PathBuf::from(p));
+        assert!(has(r"C:\Users\u\Desktop\Tor Browser\Browser\firefox.exe"));
+        assert!(has(r"C:\Users\u\Downloads\Tor Browser\Browser\firefox.exe"));
+        assert!(has(r"C:\Users\u\AppData\Local\Tor Browser\Browser\firefox.exe"));
+        assert!(has(r"C:\Program Files\Tor Browser\Browser\firefox.exe"));
+        assert!(has(r"D:\Apps\Tor Browser\Browser\firefox.exe"));
+        // Chocolatey: its own folder (ChocolateyInstall), the default one, and the one
+        // UniGetUI installs for the user.
+        assert!(has(r"D:\choco\lib\tor-browser\tools\tor-browser\Browser\firefox.exe"));
+        assert!(has(r"C:\ProgramData\chocolatey\lib\tor-browser\tools\tor-browser\Browser\firefox.exe"));
+        assert!(has(r"C:\Users\u\AppData\Local\UniGetUI\Chocolatey\lib\tor-browser\tools\tor-browser\Browser\firefox.exe"));
+        assert!(c.iter().all(|p| p.ends_with(r"Browser\firefox.exe")));
+    }
+
+    #[test]
+    fn unsafe_or_missing_variables_add_nothing() {
+        let bad = |v: &str| match v {
+            "ChocolateyInstall" => Some(r"\\server\share".into()),
+            "LOCALAPPDATA" => Some("".into()),
+            _ => None,
+        };
+        let c = tor_browser_candidates(&bad, Path::new(r"D:\Apps\Panel"));
+        assert!(c.iter().all(|p| !p.to_string_lossy().starts_with(r"\\")), "{c:?}");
+        assert!(c.iter().all(|p| p.is_absolute()), "{c:?}");
+    }
 }
 
 /// Whether the Tor Browser of `firefox_exe` is running: its profile keeps `parent.lock`

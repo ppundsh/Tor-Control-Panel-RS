@@ -359,4 +359,6 @@ pub mod window {
     pub fn wake_hidden_window(_hwnd: isize) {}
 
     pub fn apply_backdrop(_hwnd: isize, _dark_mode: bool) {}
+
+    pub fn keep_maximized_in_work_area(_hwnd: isize) {}
 }

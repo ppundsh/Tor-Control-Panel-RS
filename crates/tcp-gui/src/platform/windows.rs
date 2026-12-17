@@ -82,6 +82,11 @@ pub mod window {
         restore_window_from_tray, wake_hidden_window,
     };
 
+    /// Maximizing fills the monitor's work area, not the taskbar (the window has no caption).
+    pub fn keep_maximized_in_work_area(hwnd: isize) {
+        tcp_win32::maximize::keep_in_work_area(hwnd);
+    }
+
     /// Window frame effects of the system (Windows 11: dark title area, Mica backdrop).
     pub fn apply_backdrop(hwnd: isize, dark_mode: bool) {
         tcp_win32::theme::apply_win11_dwm(hwnd, dark_mode);

@@ -1557,6 +1557,7 @@ Use it when the guards stay unreachable or very slow and Tor does not switch, wh
     ("monitor.circuits.search_in_all", "其他檢視有 {n} 條符合，切換到「全部」", "{n} matches in other views: switch to \"All\""),
     ("monitor.circuits.show_ipv6_and_ports", "顯示連接埠與 IPv6 位址", "Show ports and IPv6 addresses"),
     ("titlebar.search_circuits", "搜尋迴路（國家、節點、IP、指紋）", "Search circuits (country, relay, IP, fingerprint)"),
+    ("titlebar.search_countries", "搜尋國家（名稱或代碼）", "Search countries (name or code)"),
     ("titlebar.search_relays", "搜尋節點（名稱、IP、指紋、國家、版本）", "Search relays (name, IP, fingerprint, country, version)"),
     ("monitor.relays.role_all", "全部角色", "All roles"),
     ("monitor.relays.conditions", "條件", "Conditions"),

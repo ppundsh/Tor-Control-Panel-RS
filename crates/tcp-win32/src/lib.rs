@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod conn_owner;
 pub mod dpapi;
 pub mod hello;
+pub mod maximize;
 pub mod power;
 pub mod net;
 pub mod notify;
