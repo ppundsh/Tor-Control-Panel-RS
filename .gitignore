@@ -1,0 +1,24 @@
+# Build output
+/target/
+/dist/
+
+# Logs and temporary files
+*.log
+*.tmp
+
+# Runtime data (Tor Expert Bundle, geoip, profile) when run from the source tree
+Data/
+Tor/
+
+# Local backups made while editing
+/.backup/
+
+# Editors and OS files
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+Desktop.ini
+
+# Hand-off notes for Claude Code (not part of the project)
+/handoff/

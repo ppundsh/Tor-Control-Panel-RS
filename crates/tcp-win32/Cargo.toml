@@ -1,0 +1,14 @@
+[package]
+publish = false
+name = "tcp-win32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Windows 11 native integration: DWM theme/accent, Job Object sandbox, ICMP, UPnP, PE version"
+
+[dependencies]
+tcp-core = { path = "../tcp-core" }
+windows.workspace = true
+windows-core.workspace = true
+thiserror.workspace = true

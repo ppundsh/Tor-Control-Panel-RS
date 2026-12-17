@@ -1,0 +1,34 @@
+#![forbid(unsafe_code)]
+
+pub mod app_isolation;
+pub mod backup;
+pub mod outbound;
+pub mod password;
+pub mod bridges;
+pub mod update;
+pub mod update_core;
+pub mod clock;
+pub mod config;
+pub mod favicon;
+pub mod control;
+pub mod i18n;
+pub mod metrics;
+pub mod moat;
+pub mod models;
+pub mod ephemeral;
+pub mod hs_auth;
+pub mod hs_keys;
+pub mod icon_store;
+pub mod onion_auth;
+pub mod parsers;
+pub mod profile;
+pub mod ranking;
+pub mod sanitize;
+pub mod scanner;
+pub mod secrets;
+pub mod tools;
+pub mod tor_family;
+pub mod uptime_tracker;
+pub mod vault;
+pub mod torrc;
+pub mod version_check;

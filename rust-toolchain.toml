@@ -1,0 +1,5 @@
+# One compiler version for local builds, CI and releases (update deliberately).
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

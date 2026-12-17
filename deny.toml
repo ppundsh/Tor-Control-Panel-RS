@@ -1,0 +1,35 @@
+# cargo-deny settings (run by scripts\build.ps1 as `cargo deny --locked check
+# advisories bans sources`). Purpose: catch supply-chain problems before building.
+#
+#   advisories  RustSec advisory database: crate versions reported as malicious,
+#               vulnerable, unmaintained or yanked from crates.io
+#   sources     crates may come from crates.io only (no other registries, no git)
+#   bans        no wildcard version requirements
+#
+# A finding that has been reviewed and accepted can be listed under
+# [advisories] ignore with the advisory ID and the reason.
+
+[graph]
+# The program is built for Windows only.
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    # Only the AVX-512 backend is affected, which curve25519-dalek 4.x selects only
+    # on nightly Rust; this program is built with stable Rust (serial/AVX2 backends).
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend not used: built with stable Rust" },
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+# Workspace crates refer to each other by path (they set publish = false).
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -1,0 +1,94 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tcp-core",
+    "crates/tcp-win32",
+    "crates/tcp-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/ppundsh/tor-control-panel-rs"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+zeroize = { version = "1.8", features = ["derive"] }
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+rand = "0.8"
+hex = "0.4"
+# Backups: compression and binary parts (both already used by ureq).
+flate2 = "1.1"
+base64 = "0.22"
+ring = "0.17"
+# Password key derivation (Argon2id) and password strength (common passwords, patterns).
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+zxcvbn = { version = "3", default-features = false }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+thiserror = "2"
+# Local time needs the "local-offset" feature (UTC offset from the system).
+time = { version = "0.3", features = ["local-offset"] }
+ureq = { version = "2.12", default-features = false, features = ["tls", "json", "socks-proxy", "gzip"] }
+# Same root store ureq's own TLS uses; needed for the byte-counting Onionoo connector.
+webpki-roots = "0.26"
+
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+egui = "0.31"
+egui_extras = { version = "0.31", features = ["image"] }
+egui_plot = "0.31"
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+tray-icon = "0.19"
+rfd = "0.15"
+
+windows = { version = "0.58", features = [
+    "Foundation",
+    "Security_Credentials_UI",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WindowsWebServices",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_DataExchange",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.58"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"
+
+# Argon2 (64 MiB per key) and the password rating are far too slow unoptimized; the
+# tests time them.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.zxcvbn]
+opt-level = 3
+[profile.dev.package.fancy-regex]
+opt-level = 3
+[profile.dev.package.regex-automata]
+opt-level = 3
