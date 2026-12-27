@@ -5,16 +5,21 @@ pub const APP_NAME: &str = "Tor Control Panel RS";
 
 mod app;
 mod diagnostics;
+mod display_reset;
 mod i18n;
 mod i18n_adv;
 mod i18n_ui;
+mod ident;
 mod list_anim;
 mod live_status;
 mod log_i18n;
+mod log_tor_zh;
 mod motion;
 mod platform;
+mod reflow;
 mod sbom;
 mod self_update;
+mod shell_layout;
 mod theme_win11;
 mod translations;
 mod views;
@@ -23,7 +28,29 @@ mod widgets;
 use app::TcpApp;
 use crate::platform::profile::{parse_profile_arg, resolve_profile_paths, ProfileLock};
 
+/// The two steps of the release workflow that need this very program. They end it before
+/// it opens a window or creates its Data folder.
+fn release_step() -> Option<Result<(), String>> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let [step, file] = args.as_slice() else { return None };
+    let file = std::path::Path::new(file);
+    match step.to_str()? {
+        "--write-sbom" => {
+            Some(sbom::release_cyclonedx_json().and_then(|t| std::fs::write(file, t).map_err(|e| e.to_string())))
+        }
+        "--verify-update" => Some(tcp_core::update::verify_release_folder(file).map(|name| println!("signature valid: {name}"))),
+        _ => None,
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    if let Some(result) = release_step() {
+        if let Err(e) = result {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
@@ -47,6 +74,10 @@ fn main() -> eframe::Result<()> {
             let _ = std::fs::write(&crash_file, &text);
             default_hook(info);
             if thread == "main" {
+                // The graphics driver was reset: start again instead of ending.
+                if info.location().is_some_and(|l| display_reset::is_display_failure(l.file())) && display_reset::restart() {
+                    std::process::exit(101);
+                }
                 crate::platform::profile::error_box(
                     crate::APP_NAME,
                     &format!("程式發生錯誤，已將詳細資訊寫入：\n{}\n\n{info}", crash_file.display()),
@@ -68,10 +99,11 @@ fn main() -> eframe::Result<()> {
             return Ok(());
         }
     };
-    // After an update the previous program may still be closing: wait for its profile lock.
+    let resumed = display_reset::resumed();
+    // After a restart the previous program may still be closing: wait for its profile lock.
     self_update::cleanup_after_update();
     let mut acquired = ProfileLock::acquire(&profile_paths.profile_dir);
-    if acquired.is_err() && self_update::started_after_update() {
+    if acquired.is_err() && (self_update::started_after_update() || resumed.is_some()) {
         for _ in 0..40 {
             std::thread::sleep(std::time::Duration::from_millis(500));
             acquired = ProfileLock::acquire(&profile_paths.profile_dir);
@@ -96,9 +128,12 @@ fn main() -> eframe::Result<()> {
         }
     };
 
+    if let Some(r) = &resumed {
+        std::thread::sleep(r.wait());
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1120.0, 740.0])
-        .with_min_inner_size([880.0, 560.0])
+        .with_min_inner_size(shell_layout::MIN_WINDOW)
         .with_decorations(false)
         .with_transparent(true)
         .with_title(crate::APP_NAME);
@@ -108,12 +143,9 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_inner_size([g.w, g.h]).with_position([g.x, g.y]).with_maximized(g.maximized);
     }
 
-    let rgba = app::render_status_icon_rgba(app::TrayStatusKind::Disconnected, 64);
-    let viewport = viewport.with_icon(std::sync::Arc::new(egui::IconData {
-        rgba,
-        width: 64,
-        height: 64,
-    }));
+    // An empty icon keeps eframe from setting one scaled from a single image, which it does
+    // whenever the window is first activated; the program sets its own (`sync_status_icons`).
+    let viewport = viewport.with_icon(std::sync::Arc::new(egui::IconData::default()));
 
     let options = eframe::NativeOptions {
         viewport,
@@ -124,7 +156,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let ended = eframe::run_native(
         crate::APP_NAME,
         options,
         Box::new(move |cc| {
@@ -135,5 +167,15 @@ fn main() -> eframe::Result<()> {
                 exe_dir,
             )))
         }),
-    )
+    );
+    // The window could not be opened or a frame could not be shown.
+    if let Err(e) = &ended {
+        if display_reset::is_display_error(e) {
+            if display_reset::restart() {
+                return Ok(());
+            }
+            crate::platform::profile::error_box(crate::APP_NAME, &format!("無法使用顯示卡繪製視窗。\nCannot draw the window with the graphics card.\n\n{e}"));
+        }
+    }
+    ended
 }

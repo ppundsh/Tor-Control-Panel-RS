@@ -1,14 +1,18 @@
-# release.config.psd1 — the only project-specific values of the shared release standard
-# (same as CBXShell-RS and NasLanManager). Scripts that read it:
-#   scripts\release-manifest.ps1, scripts\approve-release.ps1
+# Project settings of the shared release standard (dev-standards docs/release-standard.md §5.1).
+# Read by ds release, ds approve, ds github and scripts\release-manifest.ps1.
 @{
     # GitHub owner/repo that hosts the releases (must match tcp_core::update::REPO)
     Repo              = 'ppundsh/tor-control-panel-rs'
-    # Program file built into dist\ and attached to every release; {version} is replaced
-    Asset             = 'TorControlPanel-RS-{version}-x64.exe'
+    AppName           = 'Tor Control Panel RS'
+    Description       = 'A Windows desktop app for running and managing Tor: connection status, circuits, bridges, onion services, country selection for relays, and a bookmark list of .onion sites.'
+    Topics            = @('anonymity', 'desktop-app', 'egui', 'onion-service', 'privacy', 'rust', 'tor', 'tor-bridges', 'tor-gui', 'tor-network', 'windows', 'windows-11')
+    Type              = 'A'
+    # Start of every asset name. The updater downloads <AssetBase>-<version>-windows-x64-setup.exe,
+    # which is the program itself: there is no installer.
+    AssetBase         = 'tor-control-panel-rs'
     # First line of the approval statement; must equal tcp_core::update_core::APPROVAL_NAMESPACE
     ApprovalNamespace = 'tor-control-panel-rs-release'
-    # Where the version lives, and a regex whose first group captures it
-    VersionFile       = 'Cargo.toml'
-    VersionRegex      = '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"'
+    VersionFiles      = @(
+        @{ Path = 'Cargo.toml'; Regex = '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"' }
+    )
 }

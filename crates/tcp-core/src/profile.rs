@@ -11,6 +11,8 @@ pub const TOR_DATA_DIR: &str = "tor_data";
 pub const BRIDGE_CACHE_FILE: &str = "bridge_cache.toml";
 /// Built-in bridges fetched from Moat.
 pub const BUILTIN_BRIDGES_FILE: &str = "builtin_bridges.json";
+/// Fallback directories fetched from the Tor Project.
+pub const FALLBACK_DIRS_FILE: &str = "fallback_dirs.json";
 /// Relay details from Onionoo (encrypted with the secrets codec).
 pub const ONIONOO_CACHE_FILE: &str = "onionoo_cache.json";
 /// Node list templates of the node selection strategy.

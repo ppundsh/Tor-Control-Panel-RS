@@ -9,7 +9,7 @@ pub const CONFIG_VERSION: u32 = 21;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("Failed to read configuration: {0}")]
+    #[error("Settings file: {0}")]
     Io(#[from] std::io::Error),
     #[error("Failed to parse TOML configuration: {0}")]
     TomlDe(#[from] toml::de::Error),
@@ -17,6 +17,15 @@ pub enum ConfigError {
     TomlSer(#[from] toml::ser::Error),
     #[error("Failed to save secret settings: {0}")]
     Secrets(String),
+}
+
+/// A value that is not known counts as the default instead of rejecting the whole file.
+fn de_or_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    Ok(toml::Value::deserialize(d)?.try_into().unwrap_or_default())
 }
 
 fn de_zeroizing<'de, D>(d: D) -> Result<Zeroizing<String>, D::Error>
@@ -107,39 +116,6 @@ pub enum FallbackDirSource {
     BuiltIn,
     Custom,
 }
-
-pub const BUILTIN_FALLBACK_DIRS: &[&str] = &[
-    "5.42.82.205 orport=4242 id=31EC3B9A38E197863647E7DBDE90771887C3E259 ipv6=[2a12:5940:b69d::3:3]:4242",
-    "5.182.86.212 orport=443 id=8B31226353E33A49D43A0140F05AA056337E8578 ipv6=[2a12:5940:144f::2]:443",
-    "42.98.37.4 orport=9001 id=51F3211DFBCB2634C716507CAA9840E1BE4F6A52 ipv6=[2404:c800:9136:8325:583f:ecf0:4929:1d0d]:9001",
-    "45.135.132.20 orport=9100 id=4BE157590C498B8F9C83D9C3E18D2C439E7B8051",
-    "51.77.85.49 orport=9001 id=9C1AFB8EEB161ABA1F59808BDC47DD29449B35B5",
-    "77.83.247.99 orport=9001 id=FBED68C44F1FC4C76CCCEC56FF50487438DA786F",
-    "79.26.168.42 orport=9001 id=24E97EC8EF0C790E44638D2A9274C2E0482FA299",
-    "79.113.195.202 orport=1337 id=EDCB7C24A74A6D95EECD00EADD596572B48D49CF",
-    "84.1.49.176 orport=9001 id=B607C12B7B90583BA13DCCC704EBDD6FDF1D5ECF",
-    "84.166.218.113 orport=9001 id=8490335C4E56DEE0F18C99329827DDB0EBE194F3",
-    "85.238.80.120 orport=443 id=3E39D786D4D01BE70430C1C0EEBD3F401556A5B5",
-    "85.239.34.173 orport=9001 id=82FC9061D5F3AC5035B8E6D86971CC8FB8B9ABD3",
-    "92.205.163.226 orport=23 id=BD0B45A05A1951571863F28007550A2ABEBB31DE ipv6=[2a00:1169:110:2990::]:23",
-    "92.205.163.226 orport=70 id=E154CBCAB356F8E6913CB8809EC285819CE7FD0A ipv6=[2a00:1169:110:2990::]:70",
-    "92.205.163.226 orport=110 id=1617CF703AFBE6D61FE8468A39C65C08B13A3F0E ipv6=[2a00:1169:110:2990::]:110",
-    "92.205.163.226 orport=143 id=6B32110B682DC79F3B30437781D9361204CE0A70 ipv6=[2a00:1169:110:2990::]:143",
-    "92.205.185.52 orport=23 id=DBD404F36936B07A4940F73A5B113BA923B6463C ipv6=[2a00:1169:112:de0::]:23",
-    "92.205.185.52 orport=70 id=4A62031E5509080ED300ACEB372073B3D2D595E8 ipv6=[2a00:1169:112:de0::]:70",
-    "92.205.185.52 orport=110 id=4D9ED533972D42CC8D8C61B835F68C3942E1E8B8 ipv6=[2a00:1169:112:de0::]:110",
-    "92.205.185.52 orport=143 id=1D619E70D9529A6F4AF76D59BF3DDDC0E0B0D767 ipv6=[2a00:1169:112:de0::]:143",
-    "109.107.181.132 orport=47716 id=E59D1EA275843A08DFF5D8E22F8D7E0CDD538058 ipv6=[2a12:5940:96d9::2]:47716",
-    "109.107.190.171 orport=443 id=B7B2E9E3CC692864F56CB3D577EE0D5349A533EF ipv6=[2a12:5940:7515::2]:443",
-    "111.254.215.252 orport=9001 id=B319D987C712803523C87EFE402EFDB7A932103C ipv6=[2001:b011:c009:ad:6123:8906:fd4e:5e55]:9001",
-    "146.185.253.53 orport=9001 id=B9C7E9F8597F37AF448584D235A195F63B93A781",
-    "185.22.154.41 orport=8081 id=E9393582F5DFABEC8253194817486534E1EFA4FD ipv6=[2a00:b700::f9]:8081",
-    "185.22.155.168 orport=8081 id=D9997BF64103892CDB7ED08CA48E93B69393DFD4 ipv6=[2a00:b700::2ab]:8081",
-    "185.237.100.26 orport=9001 id=71986901178D81CBFD56484308B301D873E0760C",
-    "185.247.184.105 orport=9001 id=B9B267EF3716498DACF5D79CEDD7D025876398A1 ipv6=[2a05:541:110:3e::1]:9001",
-    "193.233.233.124 orport=443 id=6E72BCD5FB46EB6BEC9543EEC3F70140D5F8EB8A ipv6=[2a12:5940:53f7::2]:443",
-    "194.26.229.197 orport=65533 id=81620DD39679934CC22E7D635CBCA8B7D5502564",
-];
 
 /// Extracts the relay hex fingerprint from a `FallbackDir` line (`id=<HEX>`).
 pub fn fallback_dir_fingerprint(line: &str) -> Option<&str> {
@@ -279,10 +255,9 @@ pub enum DosDefenseType {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum LogSplitMode {
-    #[default]
-    None,
     Monthly,
     Weekly,
+    #[default]
     Daily,
 }
 
@@ -348,6 +323,10 @@ pub struct AppConfig {
     /// before replacing it.
     #[serde(skip)]
     pub settings_unsaved_copy: bool,
+    /// Copies of `secrets.dat` that may still hold the address book after it was
+    /// encrypted (they could not be changed).
+    #[serde(skip)]
+    pub book_copies_left: Vec<String>,
     /// Open address book entries with Tor Browser, the default browser or copy only.
     pub bookmark_open: BookmarkOpen,
     /// Path of Tor Browser's `firefox.exe` (empty: detect).
@@ -582,6 +561,7 @@ impl Default for AppConfig {
             secrets_status: crate::secrets::SecretsStatus::Ok,
             secrets_checked: false,
             settings_unsaved_copy: false,
+            book_copies_left: Vec::new(),
             bookmark_open: BookmarkOpen::TorBrowser,
             tor_browser_path: String::new(),
             bookmark_icons_auto: false,
@@ -647,11 +627,10 @@ pub struct GeneralConfig {
     pub all_time_rx: u64,
     pub all_time_tx: u64,
     pub notifications: NotificationsConfig,
-    pub hide_ipv6_in_lists: bool,
-    pub clear_previous_search_query: bool,
     pub enable_traffic_counter: bool,
     pub traffic_counter_start: String,
     pub log_write_file: bool,
+    #[serde(deserialize_with = "de_or_default")]
     pub log_split_mode: LogSplitMode,
     pub log_auto_clear_on_start: bool,
     pub log_auto_delete_hours: i64,
@@ -787,14 +766,12 @@ impl Default for GeneralConfig {
             all_time_rx: 0,
             all_time_tx: 0,
             notifications: NotificationsConfig::default(),
-            hide_ipv6_in_lists: false,
-            clear_previous_search_query: false,
             enable_traffic_counter: true,
             traffic_counter_start: String::new(),
             log_write_file: false,
-            log_split_mode: LogSplitMode::None,
+            log_split_mode: LogSplitMode::Daily,
             log_auto_clear_on_start: false,
-            log_auto_delete_hours: -1,
+            log_auto_delete_hours: 730,
             log_auto_scroll: true,
             log_word_wrap: true,
             log_limit_lines: true,
@@ -839,6 +816,8 @@ pub struct NetworkConfig {
     pub bridges: Vec<String>,
     pub use_fallback_dirs: bool,
     pub fallback_dirs_source: FallbackDirSource,
+    /// Refresh the built-in fallback directories through Tor after it connects.
+    pub fallback_auto_update: bool,
     #[serde(default = "default_true")]
     pub exclude_unsuitable_fallback_dirs: bool,
     pub fallback_dirs: Vec<String>,
@@ -983,6 +962,7 @@ impl Default for NetworkConfig {
             bridges: Vec::new(),
             use_fallback_dirs: true,
             fallback_dirs_source: FallbackDirSource::BuiltIn,
+            fallback_auto_update: true,
             exclude_unsuitable_fallback_dirs: true,
             fallback_dirs: Vec::new(),
             reachable_addresses: String::new(),
@@ -1712,6 +1692,15 @@ impl FilterTemplate {
 #[serde(default)]
 pub struct FilterTemplateStore {
     pub templates: Vec<FilterTemplate>,
+    /// The file could not be read and has no copy yet: the next save makes one first.
+    #[serde(skip)]
+    keep_first: bool,
+}
+
+impl From<Vec<FilterTemplate>> for FilterTemplateStore {
+    fn from(templates: Vec<FilterTemplate>) -> Self {
+        Self { templates, keep_first: false }
+    }
 }
 
 impl FilterTemplateStore {
@@ -1725,11 +1714,31 @@ impl FilterTemplateStore {
             .unwrap_or_default()
     }
 
-    pub fn save_atomic(&self, path: &Path) -> Result<(), ConfigError> {
+    /// Like [`Self::load_or_default`], but keeps a file that cannot be read as
+    /// `<name>.broken` and returns the reason.
+    pub fn load_resilient(path: &Path) -> (Self, Option<String>) {
+        let read = match fs::read_to_string(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            r => r.map_err(|e| e.to_string()),
+        };
+        match read.and_then(|s| toml::from_str(&s).map_err(|e: toml::de::Error| e.message().replace('\n', "; "))) {
+            Ok(store) => (store, None),
+            Err(e) => {
+                let keep_first = crate::secrets::keep_broken(path).is_err();
+                (Self { keep_first, ..Self::default() }, Some(e))
+            }
+        }
+    }
+
+    pub fn save_atomic(&mut self, path: &Path) -> Result<(), ConfigError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let serialized = toml::to_string_pretty(self)?;
+        if self.keep_first && path.exists() {
+            crate::secrets::keep_broken(path)?;
+        }
+        self.keep_first = false;
         let tmp_path = path.with_extension("toml.tmp");
         fs::write(&tmp_path, serialized)?;
         fs::rename(&tmp_path, path)?;
@@ -1833,6 +1842,10 @@ impl Default for TransportsConfig {
 impl AppConfig {
     /// Zero-trust sanitization: strips control/newline injection chars and clamps numeric bounds.
     pub fn sanitize(&mut self) {
+        // One method, renamed in Tor 0.4.9.1; the torrc gets the name that version knows.
+        if self.server.bridge_distribution == "moat" {
+            self.server.bridge_distribution = "settings".to_string();
+        }
         if !TRANS_PORT_SUPPORTED {
             // Windows builds of tor have no transparent proxy support.
             self.network.trans_port = 0;

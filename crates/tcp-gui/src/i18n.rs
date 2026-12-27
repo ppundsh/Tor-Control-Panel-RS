@@ -223,8 +223,6 @@ pub struct Texts {
     pub tog_close_tray: &'static str,
     pub tog_avoid_disk: &'static str,
     pub tog_safe_logging: &'static str,
-    pub tog_hide_ipv6: &'static str,
-    pub tog_clear_search: &'static str,
     pub tog_check_updates: &'static str,
     pub tog_check_updates_connect: &'static str,
     pub hint_check_updates_connect: &'static str,
@@ -241,7 +239,6 @@ pub struct Texts {
     pub tog_limit_log_lines: &'static str,
     pub tog_auto_clear_log: &'static str,
     pub tog_write_log_file: &'static str,
-    pub split_none: &'static str,
     pub split_monthly: &'static str,
     pub split_weekly: &'static str,
     pub split_daily: &'static str,
@@ -617,8 +614,6 @@ pub fn get_texts(lang: Language) -> Texts {
             tog_close_tray: "關閉時自動隱藏到系統匣",
             tog_avoid_disk: "減少磁碟操作次數",
             tog_safe_logging: "安全日誌",
-            tog_hide_ipv6: "在介面清單中隱藏 IPv6 位址",
-            tog_clear_search: "清除清單中先前的搜尋紀錄",
             tog_check_updates: "啟動時檢查 Tor 官方新版本（直接連線，有風險）",
             tog_check_updates_connect: "連線成功時檢查 Tor 官方新版本（經由 Tor）",
             hint_check_updates_connect: "Tor 連線成功後，經由本機 SocksPort 透過 Tor 網路查詢 torproject.org，網路監控者只會看到 Tor 流量。",
@@ -635,7 +630,6 @@ pub fn get_texts(lang: Language) -> Texts {
             tog_limit_log_lines: "限制日誌行數",
             tog_auto_clear_log: "每次啟動時清除",
             tog_write_log_file: "寫入日誌檔案",
-            split_none: "不分割",
             split_monthly: "按月",
             split_weekly: "按週",
             split_daily: "按日",
@@ -1006,8 +1000,6 @@ pub fn get_texts(lang: Language) -> Texts {
             tog_close_tray: "Close to system tray",
             tog_avoid_disk: "Reduce disk writes (AvoidDiskWrites)",
             tog_safe_logging: "Safe Logging",
-            tog_hide_ipv6: "Hide IPv6 addresses in relay lists",
-            tog_clear_search: "Clear previous search query",
             tog_check_updates: "Check for Tor updates on startup (direct connection, risky)",
             tog_check_updates_connect: "Check for Tor updates once connected (via Tor)",
             hint_check_updates_connect: "After Tor bootstraps, queries torproject.org through the local SocksPort over the Tor network; observers only see Tor traffic.",
@@ -1024,7 +1016,6 @@ pub fn get_texts(lang: Language) -> Texts {
             tog_limit_log_lines: "Limit log lines",
             tog_auto_clear_log: "Clear logs on startup",
             tog_write_log_file: "Write log to file",
-            split_none: "None",
             split_monthly: "Monthly",
             split_weekly: "Weekly",
             split_daily: "Daily",
@@ -1192,7 +1183,7 @@ pub fn get_texts(lang: Language) -> Texts {
 }
 
 /// Resolved advanced-settings labels and hints for one language.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct AdvTable {
     pub labels: std::collections::HashMap<&'static str, &'static str>,
     pub hints: std::collections::HashMap<&'static str, &'static str>,
@@ -1222,6 +1213,16 @@ pub fn builtin_adv(en: bool) -> &'static AdvTable {
         }
         t
     })
+}
+
+/// The interface language the program starts in: the saved one, or without usable saved
+/// settings (first run) the one that suits the Windows display language.
+pub fn startup_language(saved: Option<&str>, windows_is_chinese: bool) -> String {
+    match saved {
+        Some(s) => s.to_string(),
+        None if windows_is_chinese => "zh-TW".to_string(),
+        None => "en".to_string(),
+    }
 }
 
 static CURRENT: std::sync::RwLock<Option<&'static AdvTable>> = std::sync::RwLock::new(None);
@@ -1479,8 +1480,6 @@ impl Texts {
             "tog_close_tray" => self.tog_close_tray = value,
             "tog_avoid_disk" => self.tog_avoid_disk = value,
             "tog_safe_logging" => self.tog_safe_logging = value,
-            "tog_hide_ipv6" => self.tog_hide_ipv6 = value,
-            "tog_clear_search" => self.tog_clear_search = value,
             "tog_check_updates" => self.tog_check_updates = value,
             "tog_check_updates_connect" => self.tog_check_updates_connect = value,
             "hint_check_updates_connect" => self.hint_check_updates_connect = value,
@@ -1497,7 +1496,6 @@ impl Texts {
             "tog_limit_log_lines" => self.tog_limit_log_lines = value,
             "tog_auto_clear_log" => self.tog_auto_clear_log = value,
             "tog_write_log_file" => self.tog_write_log_file = value,
-            "split_none" => self.split_none = value,
             "split_monthly" => self.split_monthly = value,
             "split_weekly" => self.split_weekly = value,
             "split_daily" => self.split_daily = value,
@@ -1862,8 +1860,6 @@ impl Texts {
             ("tog_close_tray", self.tog_close_tray),
             ("tog_avoid_disk", self.tog_avoid_disk),
             ("tog_safe_logging", self.tog_safe_logging),
-            ("tog_hide_ipv6", self.tog_hide_ipv6),
-            ("tog_clear_search", self.tog_clear_search),
             ("tog_check_updates", self.tog_check_updates),
             ("tog_check_updates_connect", self.tog_check_updates_connect),
             ("hint_check_updates_connect", self.hint_check_updates_connect),
@@ -1880,7 +1876,6 @@ impl Texts {
             ("tog_limit_log_lines", self.tog_limit_log_lines),
             ("tog_auto_clear_log", self.tog_auto_clear_log),
             ("tog_write_log_file", self.tog_write_log_file),
-            ("split_none", self.split_none),
             ("split_monthly", self.split_monthly),
             ("split_weekly", self.split_weekly),
             ("split_daily", self.split_daily),
@@ -2044,5 +2039,21 @@ impl Texts {
             ("tog_as_conflux", self.tog_as_conflux),
             ("btn_run_auto_select", self.btn_run_auto_select),
         ]
+    }
+}
+
+#[cfg(test)]
+mod startup_language_tests {
+    use super::startup_language;
+
+    #[test]
+    fn windows_decides_only_without_saved_settings() {
+        assert_eq!(startup_language(None, true), "zh-TW");
+        assert_eq!(startup_language(None, false), "en");
+        for chinese in [true, false] {
+            for saved in ["zh-TW", "en", "my-translation"] {
+                assert_eq!(startup_language(Some(saved), chinese), saved);
+            }
+        }
     }
 }

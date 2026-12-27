@@ -1,0 +1,32 @@
+#!/bin/sh
+# dev-standards-template: commit-msg v1
+# Commit message format on task-sheet branches (dev-standards docs/workflow.md).
+# Branch feature|fix|hotfix/T-<digits>-<slug>  =>  first line "<type> T-<digits>: <summary>",
+# where T-<digits> is exactly the id written in the branch name (T-012 is not T-12).
+#   type    = feat|fix|test|refactor|docs|chore|perf|wip|build|ci (no scope)
+#   summary = non-empty text after ": "
+# A branch starting with feature/, fix/ or hotfix/ that does not match the pattern is rejected.
+# Other branches (main, claude/..., detached HEAD) are not checked.
+# Git-generated first lines (Merge, Revert, fixup!, squash!, amend!) and '#' comment lines are allowed/skipped.
+msg_file="$1"
+branch=$(git symbolic-ref --short -q HEAD 2>/dev/null)
+case "$branch" in
+  feature/*|fix/*|hotfix/*) ;;
+  *) exit 0 ;;
+esac
+id=$(printf '%s' "$branch" | sed -n 's#^[a-z]*/\(T-[0-9][0-9]*\)-.\{1,\}$#\1#p')
+if [ -z "$id" ]; then
+  echo "commit-msg: branch must be <feature|fix|hotfix>/T-<digits>-<slug> (got '$branch')" >&2
+  exit 1
+fi
+first=$(grep -v '^#' "$msg_file" | sed -n '/[^[:space:]]/{p;q;}')
+case "$first" in
+  "Merge "*|"Revert "*|"fixup! "*|"squash! "*|"amend! "*) exit 0 ;;
+esac
+if ! printf '%s\n' "$first" | grep -Eq "^(feat|fix|test|refactor|docs|chore|perf|wip|build|ci) ${id}: [^[:space:]]"; then
+  echo "commit-msg: first line must be '<type> ${id}: <summary>' (no scope, non-empty summary)" >&2
+  echo "            type = feat|fix|test|refactor|docs|chore|perf|wip|build|ci" >&2
+  echo "            got  = '$first'" >&2
+  exit 1
+fi
+exit 0

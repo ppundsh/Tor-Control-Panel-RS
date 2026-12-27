@@ -370,10 +370,12 @@ fn render_change_node_list_submenu(
         ui.menu_button(title, |ui| {
             if allow_fp {
                 let already = has_list_fp(target_list, &fp);
-                let short_fp: String = fp.chars().take(16).collect();
-                let lbl = crate::trf!(
-                    "monitor.change_node_list_submenu.item_fingerprint",
-                    fp = format!("{short_fp}…")
+                let lbl = crate::ident::shortest(&crate::trf!("monitor.change_node_list_submenu.item_fingerprint", fp = fp));
+                let lbl = crate::ident::job(
+                    &lbl,
+                    &egui::TextStyle::Button.resolve(ui.style()),
+                    ui.visuals().widgets.inactive.text_color(),
+                    ui.visuals().selection.bg_fill,
                 );
                 if ui
                     .add_enabled(!already, egui::Button::new(lbl))
@@ -1025,7 +1027,7 @@ fn render_inspected_relay_card(
                             if let Some(ref fp) = fp_opt {
 
                     // Borderless Win11 flat toolbar buttons
-                    ui.horizontal_wrapped(|ui| {
+                    crate::reflow::wrapped(ui, |ui| {
                         if let Some(r) = r_opt {
                             let b = fluent_flat_text_button_sized(
                                 ui,
@@ -1136,6 +1138,7 @@ fn render_inspected_relay_card(
                     });
 
                     ui.add_space(6.0);
+                    let fp_w = ui.available_width() - 150.0;
                     egui::Grid::new(("relay_detail_grid", card_salt))
                         .num_columns(2)
                         .spacing([16.0, 4.0])
@@ -1143,12 +1146,12 @@ fn render_inspected_relay_card(
                             ui.label(crate::i18n::tr("monitor.inspected_relay_card.fingerprint"));
                             if let Some(ref h) = hex40 {
                                 if fp.trim_start_matches('$').eq_ignore_ascii_case(h) {
-                                    ui.monospace(h);
+                                    crate::ident::label_within(ui, palette, h, 12.0, palette.text_primary, fp_w);
                                 } else {
-                                    ui.monospace(format!("{h} ({fp})"));
+                                    crate::ident::label_within(ui, palette, &format!("{h} ({fp})"), 12.0, palette.text_primary, fp_w);
                                 }
                             } else {
-                                ui.monospace(fp);
+                                crate::ident::label_within(ui, palette, fp, 12.0, palette.text_primary, fp_w);
                             }
                             ui.end_row();
                             if let Some(r) = r_opt {
@@ -1701,6 +1704,56 @@ fn render_quick_exit_country_row(
     }
 }
 
+/// Room of the look-up button around its text.
+const LOOK_UP_PAD: f32 = 30.0;
+
+/// What the status line shows in the room it has.
+#[derive(Debug, PartialEq, Eq)]
+struct StatusLineFit {
+    time: bool,
+    look_up_text: bool,
+}
+
+/// `room`: what the state and the country leave free. The look-up button always stays on
+/// the line: first it loses its text, then the connection time is left out.
+fn status_line_fit(room: f32, time_w: f32, look_up_w: f32, look_up_icon_w: f32) -> StatusLineFit {
+    let time = time_w + look_up_icon_w <= room;
+    StatusLineFit { time, look_up_text: time_w + look_up_w <= room }
+}
+
+#[cfg(test)]
+mod status_line_tests {
+    use super::*;
+
+    #[test]
+    fn the_look_up_button_gives_way_before_it_wraps() {
+        let fit = |room| status_line_fit(room, 80.0, 90.0, 60.0);
+        assert_eq!(fit(170.0), StatusLineFit { time: true, look_up_text: true });
+        assert_eq!(fit(169.0), StatusLineFit { time: true, look_up_text: false });
+        assert_eq!(fit(140.0), StatusLineFit { time: true, look_up_text: false });
+        assert_eq!(fit(139.0), StatusLineFit { time: false, look_up_text: false });
+    }
+}
+
+/// Signal of the country chosen as exit.
+fn quick_exit_quality<'a>(p: &'a StatusViewParams<'_>) -> Option<&'a ExitCountryQuality> {
+    let cc = p.active_quick_exit_country?;
+    p.exit_country_qualities.iter().find(|q| q.country_code.eq_ignore_ascii_case(cc))
+}
+
+/// Text of the exit country button and the button's width.
+fn quick_exit_label(ui: &Ui, palette: &FluentPalette, p: &StatusViewParams<'_>) -> (std::sync::Arc<egui::Galley>, f32) {
+    let label = match p.active_quick_exit_country {
+        Some(cc) => country_name(cc),
+        None => crate::i18n::tr("monitor.quick_exit_switcher.automatic").trim().to_string(),
+    };
+    let galley = ui.painter().layout_no_wrap(label, egui::FontId::proportional(13.0), palette.text_primary);
+    let flag_w = if p.active_quick_exit_country.is_some() { 23.0 } else { 0.0 };
+    let wifi_w = if quick_exit_quality(p).is_some() { 20.0 } else { 0.0 };
+    let w = galley.size().x + flag_w + wifi_w + 30.0;
+    (galley, w)
+}
+
 fn render_quick_exit_switcher(ui: &mut Ui, palette: &FluentPalette, p: &mut StatusViewParams<'_>) {
     if p.server_mode != ServerMode::None {
         return;
@@ -1718,23 +1771,8 @@ fn render_quick_exit_switcher(ui: &mut Ui, palette: &FluentPalette, p: &mut Stat
     // Automatic: no country is shown (several exits are in use at once and they change
     // with the circuits); the exits themselves are listed under "Exit relay IP".
     let display_cc = active_cc;
-    let active_q = display_cc.and_then(|cc| {
-        p.exit_country_qualities
-            .iter()
-            .find(|q| q.country_code.eq_ignore_ascii_case(cc))
-    });
-    let btn_label = match active_cc {
-        Some(cc) => country_name(cc),
-        None => crate::i18n::tr("monitor.quick_exit_switcher.automatic").trim().to_string(),
-    };
-    let galley = ui.painter().layout_no_wrap(
-        btn_label,
-        egui::FontId::proportional(13.0),
-        palette.text_primary,
-    );
-    let flag_w = if display_cc.is_some() { 23.0 } else { 0.0 };
-    let wifi_w = if active_q.is_some() { 20.0 } else { 0.0 };
-    let btn_w = galley.size().x + flag_w + wifi_w + 30.0;
+    let active_q = quick_exit_quality(p);
+    let (galley, btn_w) = quick_exit_label(ui, palette, p);
     let (btn_rect, btn_resp) =
         ui.allocate_exact_size(egui::vec2(btn_w, 26.0), egui::Sense::click());
     let hov = crate::motion::animate_bool_ease_in_out(
@@ -2720,6 +2758,24 @@ fn moon_outline(c: egui::Pos2, r: f32) -> Vec<egui::Pos2> {
     outer
 }
 
+/// Labels the four status tiles can show; the tiles are as wide as the widest needs, so
+/// they keep their width when a switch changes.
+const STATUS_TILE_LABELS: [&str; 7] = [
+    "monitor.status.new_circuit",
+    "monitor.status.start_tor",
+    "monitor.status.stop_tor",
+    "monitor.status.bridges_on",
+    "monitor.status.bridges_off",
+    "monitor.status.dormant_on",
+    "monitor.status.dormant_off",
+];
+
+/// Width of a status tile whose widest label is `label_w` wide: 8 px beside the label,
+/// and an upper limit so that four tiles fit the narrowest card.
+fn status_tile_width(label_w: f32) -> f32 {
+    (label_w + 16.0).ceil().clamp(66.0, 100.0)
+}
+
 pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewParams<'_>) {
     ui.heading(RichText::new(p.t.status).size(22.0).strong());
     ui.add_space(10.0);
@@ -2729,9 +2785,18 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
         // Square tile button. `on`: for the two switches (bridges, dormant), whether the
         // function is on; `enabled`: false while Tor is stopped for what needs it running;
         // `top_text`: shown in place of the icon when not empty (the bridge type).
+        let tile_w = status_tile_width(
+            STATUS_TILE_LABELS
+                .iter()
+                .map(|k| {
+                    let font = egui::FontId::proportional(12.0);
+                    ui.painter().layout_no_wrap(crate::i18n::tr(k).to_string(), font, palette.text_primary).size().x
+                })
+                .fold(0.0, f32::max),
+        );
         let draw_square_tile = |ui: &mut Ui, id: Id, kind: u8, label: &str, on: Option<bool>, enabled: bool, top_text: &str| -> egui::Response {
             let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(66.0, 52.0), sense);
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(tile_w, 52.0), sense);
             let hover_t = crate::motion::animate_bool_ease_in_out(ui.ctx(), id.with("h"), enabled && resp.hovered());
             if ui.is_rect_visible(rect) {
                 let p = ui.painter();
@@ -2839,7 +2904,8 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
         let total_w = ui
             .available_width()
             .min((ui.clip_rect().right() - ui.cursor().left()).max(200.0));
-        let right_col_w = 156.0_f32;
+        let tiles_w = 2.0 * tile_w + 6.0;
+        let right_col_w = tiles_w + 18.0;
         let is_stopped = matches!(
             p.state,
             TorProcessState::Stopped | TorProcessState::Error(_)
@@ -2858,7 +2924,7 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
             };
             // Where the first country starts, so the lines below line up with it.
             let mut exits_x: Option<f32> = None;
-            ui.horizontal_wrapped(|ui| {
+            crate::reflow::wrapped(ui, |ui| {
                 ui.spacing_mut().interact_size.y = 26.0;
                 let draw_top_sep = |ui: &mut Ui| {
                     let (r, _) =
@@ -2904,13 +2970,46 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
                         crate::trf!("monitor.status.error", e = e),
                     ),
                 };
+                // What the first line has room for (it does not wrap for the look-up button).
+                let text_w = |s: String, size: f32| {
+                    ui.painter().layout_no_wrap(s, egui::FontId::proportional(size), palette.text_primary).size().x
+                };
+                let gap = 6.0 + 2.0 * ui.spacing().item_spacing.x;
+                let up_time = format_uptime(p.uptime_secs);
+                let look_up = crate::i18n::tr("monitor.status.look_up");
+                let look_up_icon = look_up.split(' ').next().unwrap_or(look_up);
+                let time_size = egui::TextStyle::Body.resolve(ui.style()).size;
+                let second_w = if p.server_mode == ServerMode::None {
+                    quick_exit_label(ui, palette, p).1
+                } else if p.exit_country.is_empty() {
+                    text_w(crate::i18n::tr("monitor.status.country_detecting").to_string(), time_size)
+                } else {
+                    26.0 + text_w(country_name(p.exit_country), time_size)
+                };
+                let icon_w = gap + LOOK_UP_PAD + text_w(look_up_icon.to_string(), 13.0);
+                // The state is cut with "…" when even the button's icon would not fit.
+                let state_room = ui.available_width() - gap - second_w - 4.0; // 4: rounding of each item
+                let mut state_job = egui::text::LayoutJob::simple_singleline(
+                    format!("●  {status_txt}"),
+                    egui::FontId::proportional(15.0),
+                    badge_col,
+                );
+                if matches!(p.state, TorProcessState::Running) {
+                    state_job.wrap = egui::text::TextWrapping::truncate_at_width((state_room - icon_w).max(60.0));
+                }
+                let state_galley = ui.fonts(|f| f.layout_job(state_job));
+                let fit = status_line_fit(
+                    state_room - state_galley.size().x,
+                    gap + text_w(up_time.clone(), time_size),
+                    gap + LOOK_UP_PAD + text_w(look_up.to_string(), 13.0),
+                    icon_w,
+                );
                 centered_row_widget(ui, 26.0, |ui| {
-                    ui.colored_label(
-                        badge_col,
-                        RichText::new(format!("●  {status_txt}"))
-                            .strong()
-                            .size(15.0),
-                    );
+                    let cut = state_galley.elided;
+                    let resp = ui.label(state_galley);
+                    if cut {
+                        resp.on_hover_text(&status_txt);
+                    }
                 });
 
                 if p.server_mode == ServerMode::None {
@@ -2930,16 +3029,11 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
                         }
                     });
                 }
-                if matches!(p.state, TorProcessState::Running) {
+                if matches!(p.state, TorProcessState::Running) && fit.time {
                     draw_top_sep(ui);
                     centered_row_widget(ui, 26.0, |ui| {
-                        ui.label(
-                            RichText::new(crate::trf!(
-                                "monitor.status.connected",
-                                a0 = format_uptime(p.uptime_secs)
-                            ))
-                            .strong(),
-                        );
+                        ui.label(RichText::new(&up_time).strong())
+                            .on_hover_text(crate::trf!("monitor.status.connected", a0 = up_time));
                     });
                 }
                 let q_popup_id = Id::new("status_exit_ip_query_popup");
@@ -2948,11 +3042,11 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
                     let q_btn_id = Id::new("status_exit_ip_query_btn");
                     let is_q_open = ui.memory(|m| m.is_popup_open(q_popup_id));
                     let q_galley = ui.painter().layout_no_wrap(
-                        crate::i18n::tr("monitor.status.look_up").to_string(),
+                        if fit.look_up_text { look_up } else { look_up_icon }.to_string(),
                         egui::FontId::proportional(13.0),
                         palette.text_primary,
                     );
-                    let q_w = q_galley.size().x + 30.0;
+                    let q_w = q_galley.size().x + LOOK_UP_PAD;
                     let (q_rect, q_resp) =
                         ui.allocate_exact_size(egui::vec2(q_w, 26.0), egui::Sense::click());
                     let q_hov = crate::motion::animate_bool_ease_in_out(
@@ -2999,7 +3093,10 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
                             palette.text_secondary,
                         );
                     }
-                    let q_resp = q_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let mut q_resp = q_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if !fit.look_up_text && !is_q_open {
+                        q_resp = q_resp.on_hover_text(look_up);
+                    }
                     if q_resp.clicked() {
                         ui.memory_mut(|m| m.toggle_popup(q_popup_id));
                     }
@@ -3236,11 +3333,12 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
             };
             let total_avail = ui.available_width();
             let exit_col_w = first_line_exit_w.max(extra_line_exit_w).min(total_avail);
-            let ports_side_avail = total_avail - exit_col_w - 16.0;
+            // The gap after the column and the divider (see below).
+            let ports_side_avail = total_avail - exit_col_w - ui.spacing().item_spacing.x - 10.0;
             let side_by_side = ports_side_avail >= three_line_w;
 
             let mut render_exit_ip_block = |ui: &mut Ui| {
-                ui.horizontal_wrapped(|ui| {
+                crate::reflow::wrapped(ui, |ui| {
                     ui.spacing_mut().interact_size.y = 26.0;
                     // Title with a "?" mark: the explanation is in their bubble (a click on
                     // the mark keeps it open).
@@ -3256,7 +3354,7 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
                         let (mark, mark_resp) = ui.allocate_exact_size(egui::vec2(18.0, 26.0), egui::Sense::click());
                         crate::widgets::paint_help_mark(ui.painter(), mark.center(), mark_resp.hovered());
                         crate::widgets::pinned_hint(ui.ctx(), Id::new("status_exit_ip_help"), mark, tip);
-                        mark_resp.on_hover_text(tip);
+                        mark_resp.outer_tip(tip);
                     });
                     if groups.is_empty() {
                         centered_row_widget(ui, 26.0, |ui| {
@@ -3383,7 +3481,7 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
             }
             if !p.enabled_hidden_services.is_empty() {
                 ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
+                crate::reflow::wrapped(ui, |ui| {
                     ui.spacing_mut().interact_size.y = 26.0;
                     centered_row_widget(ui, 26.0, |ui| {
                         let (dot_r, _) =
@@ -3411,18 +3509,14 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
                             ports.join(", ")
                         };
                         if let Some(addr) = onion_opt {
-                            let short = if addr.len() > 20 {
-                                format!("{}…{}.onion", &addr[..8], "")
-                            } else {
-                                addr.clone()
-                            };
-                            let btn_lbl = format!("{hs_name} ({short})");
+                            let btn_lbl = crate::ident::shortest(&format!("{hs_name} ({addr})"));
                             let hs_btn_id = Id::new(("status_hs_copy", i));
-                            let hs_galley = ui.painter().layout_no_wrap(
-                                btn_lbl,
-                                egui::FontId::proportional(12.0),
+                            let hs_galley = ui.painter().layout_job(crate::ident::job(
+                                &btn_lbl,
+                                &egui::FontId::proportional(12.0),
                                 palette.text_primary,
-                            );
+                                palette.accent,
+                            ));
                             let hs_w = (hs_galley.size().x + 20.0).max(60.0);
                             let (hs_rect, hs_resp) = ui
                                 .allocate_exact_size(egui::vec2(hs_w, 26.0), egui::Sense::click());
@@ -3543,15 +3637,18 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
                 }
             };
             if stacked {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                // Spread over the width: the same space beside and between the tiles.
+                let gap = ((ui.available_width() - 4.0 * tile_w) / 5.0).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.add_space(gap);
                     tile_newnym(ui, p);
                     tile_power(ui, p);
                     tile_bridges(ui, p);
                     tile_dormant(ui, p);
                 });
             } else {
-                ui.allocate_ui(egui::vec2(138.0, 110.0), |ui| {
+                ui.allocate_ui(egui::vec2(tiles_w, 110.0), |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                     ui.horizontal(|ui| {
                         tile_newnym(ui, p);
@@ -3565,7 +3662,7 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
             }
         };
 
-        if total_w >= 560.0 {
+        if crate::shell_layout::two_columns(ui.ctx().screen_rect().width(), total_w, 560.0) {
             // Fixed rects: the right controls are pinned to the right edge of the visible
             // card, and the left summary is wrapped and clipped to the space left of them.
             let left_col_w = (total_w - right_col_w - 12.0).max(220.0);
@@ -3637,6 +3734,8 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
         let drag_id = Id::new("traffic_plot_drag_start");
         // The curves can be folded away (numbers and top lists stay).
         let chart_open_id = Id::new("traffic_chart_open");
+        let window_w = ui.ctx().screen_rect().width();
+        let one_row = crate::shell_layout::two_columns(window_w, ui.available_width(), TRAFFIC_ROW_MIN_W);
         let mut chart_open = crate::widgets::fold_get(ui.ctx(), &crate::widgets::fold_key(chart_open_id), true);
         let mut is_paused = ui
             .ctx()
@@ -3669,7 +3768,7 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
         crate::widgets::suppress_press_feedback(ui.ctx(), head_click.id);
         let head_hov = crate::motion::animate_bool_ease_in_out(ui.ctx(), chart_open_id.with("hov"), head_click.hovered());
         let head_pressed = head_click.is_pointer_button_down_on();
-        let toolbar_resp = ui.horizontal_wrapped(|ui| {
+        let toolbar_resp = crate::reflow::wrapped(ui, |ui| {
             ui.label(
                 RichText::new(crate::i18n::tr("monitor.status.live_traffic"))
                     .strong()
@@ -3690,24 +3789,34 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
                 .map(|s| s.rx_bytes.max(s.tx_bytes))
                 .max()
                 .unwrap_or(0);
-            ui.label(
-                RichText::new(crate::trf!(
-                    "monitor.status.peak_range_s",
-                    a0 = format_bytes(window_peak_bytes)
-                ))
-                .size(12.0)
-                .color(palette.text_secondary),
+            // The texts end before the controls: chevron, time range and filter.
+            let controls_w = if chart_open { 270.0 } else { 40.0 };
+            let text_w = (ui.available_size_before_wrap().x - controls_w).max(0.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(text_w, 18.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    if is_paused {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(crate::i18n::tr("monitor.status.paused_zoomed_view_right_click_resume"))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(palette.status_warn),
+                            )
+                            .truncate(),
+                        );
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(crate::trf!("monitor.status.peak_range_s", a0 = format_bytes(window_peak_bytes)))
+                                .size(12.0)
+                                .color(palette.text_secondary),
+                        )
+                        .truncate(),
+                    );
+                },
             );
-            if is_paused {
-                ui.colored_label(
-                    palette.status_warn,
-                    RichText::new(crate::i18n::tr(
-                        "monitor.status.paused_zoomed_view_right_click_resume",
-                    ))
-                    .size(12.0)
-                    .strong(),
-                );
-            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 {
@@ -4519,7 +4628,7 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
         });
 
         // Legend of the two layers.
-        ui.horizontal(|ui| {
+        let legend = |ui: &mut Ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let swatch = |ui: &mut Ui, hatched: bool| {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 10.0), egui::Sense::hover());
@@ -4541,16 +4650,34 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
             crate::widgets::paint_help_mark(ui.painter(), mark.center(), mark_resp.hovered());
             let tip = crate::i18n::tr("chart.legend.tip");
             crate::widgets::pinned_hint(ui.ctx(), Id::new("traffic_legend_help"), mark, tip);
-            mark_resp.on_hover_text(tip);
-        });
+            mark_resp.outer_tip(tip);
+        };
+        if one_row {
+            ui.horizontal(legend);
+        } else {
+            crate::widgets::centered_row(ui, Id::new("traffic_legend_row"), legend);
+        }
 
         ui.add_space(10.0);
         });
 
         // 3. GlassWire Arc Gauge + Split Ratio Bar + Detailed Metrics Row (responsive width)
-        let render_arc_block = |ui: &mut Ui| {
+        // `side_w`: equal columns beside the gauge with centred texts, so that the gauge
+        // stays in the middle whatever the numbers are; None: as wide as the texts.
+        let render_arc_block = |ui: &mut Ui, side_w: Option<f32>| {
+            let side = |ui: &mut Ui, add: &dyn Fn(&mut Ui)| match side_w {
+                Some(w) => {
+                    ui.allocate_ui_with_layout(egui::vec2(w, 74.0), egui::Layout::top_down(egui::Align::Center), |ui| {
+                        ui.set_width(w);
+                        add(ui);
+                    });
+                }
+                None => {
+                    ui.vertical(|ui| add(ui));
+                }
+            };
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
+                side(ui, &|ui: &mut Ui| {
                     ui.label(
                         RichText::new(format_bytes(p.traffic.session_rx))
                             .strong()
@@ -4626,7 +4753,7 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
 
                 ui.add_space(8.0);
 
-                ui.vertical(|ui| {
+                side(ui, &|ui: &mut Ui| {
                     ui.label(
                         RichText::new(format_bytes(p.traffic.session_tx))
                             .strong()
@@ -4720,33 +4847,24 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
                         let all_tx = p.all_time_tx.saturating_add(p.traffic.session_tx);
                         // Shown only while the all-time total is kept.
                         if *p.enable_traffic_counter {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(crate::i18n::tr("monitor.status.all_time_total"))
+                        crate::reflow::wrapped(ui, |ui| {
+                            crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![RichText::new(crate::i18n::tr("monitor.status.all_time_total"))
                                     .size(12.0)
-                                    .color(palette.text_secondary),
-                            );
-                            ui.label(
-                                RichText::new(format!("⬇ {}", format_bytes(all_rx)))
+                                    .color(palette.text_secondary).into(), RichText::new(format!("⬇ {}", format_bytes(all_rx)))
                                     .strong()
                                     .size(12.5)
-                                    .color(dl_color),
-                            );
-                            ui.label(
-                                RichText::new(format!("⬆ {}", format_bytes(all_tx)))
+                                    .color(dl_color).into()]);
+                            crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![RichText::new(format!("⬆ {}", format_bytes(all_tx)))
                                     .strong()
                                     .size(12.5)
-                                    .color(ul_color),
-                            );
+                                    .color(ul_color).into()]);
                             if !p.traffic_counter_start.is_empty() {
-                                ui.label(
-                                    RichText::new(crate::trf!(
+                                crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![RichText::new(crate::trf!(
                                         "monitor.status.since",
                                         a0 = p.traffic_counter_start
                                     ))
                                     .size(11.0)
-                                    .color(palette.text_secondary),
-                                );
+                                    .color(palette.text_secondary).into()]);
                             }
                         });
                         }
@@ -4755,16 +4873,18 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
             );
         };
 
-        if ui.available_width() >= 540.0 {
+        if one_row {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                render_arc_block(ui);
+                render_arc_block(ui, None);
                 ui.add_space(12.0);
                 let right_w = ui.available_width().max(180.0);
                 render_split_block(ui, right_w);
             });
         } else {
-            render_arc_block(ui);
+            let gaps = 16.0 + 4.0 * ui.spacing().item_spacing.x;
+            let side_w = ((ui.available_width() - 124.0 - gaps) * 0.5).clamp(60.0, 120.0);
+            crate::widgets::centered_row(ui, Id::new("traffic_gauge_row"), |ui| render_arc_block(ui, Some(side_w)));
             ui.add_space(8.0);
             let right_w = ui.available_width().max(180.0);
             render_split_block(ui, right_w);
@@ -5001,7 +5121,7 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
             });
         };
 
-        if ui.available_width() >= 620.0 {
+        if crate::shell_layout::two_columns(ui.ctx().screen_rect().width(), ui.available_width(), 620.0) {
             ui.columns(2, |cols| {
                 let w0 = cols[0].available_width();
                 cols[0].set_max_width(w0);
@@ -5011,11 +5131,22 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
                 render_top_domains(&mut cols[1]);
             });
         } else {
-            render_top_circs(ui);
-            ui.add_space(8.0);
-            fluent_card_divider(ui, palette);
-            ui.add_space(6.0);
-            render_top_domains(ui);
+            // No room for both: one at a time, as for the streams and sites.
+            let view_id = Id::new("st_top_view");
+            let mut view: usize = ui.data(|d| d.get_temp(view_id)).unwrap_or(0);
+            crate::widgets::centered_row(ui, Id::new("st_top_view_row"), |ui| {
+                let labels = [crate::i18n::tr("monitor.status.top_circuits_tab"), crate::i18n::tr("monitor.status.top_targets_tab")];
+                crate::widgets::fluent_segmented(ui, palette, Id::new("st_top_view_seg"), &mut view, &labels);
+            });
+            ui.data_mut(|d| d.insert_temp(view_id, view));
+            ui.add_space(4.0);
+            let slide = crate::list_anim::SwitchSlide::begin(ui, view_id, view as i32);
+            if view == 0 {
+                render_top_circs(ui);
+            } else {
+                render_top_domains(ui);
+            }
+            slide.end(ui);
         }
 
         ui.add_space(6.0);
@@ -5050,44 +5181,32 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
             })
             .count();
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(crate::i18n::tr("monitor.status.circ_bw_overhead"))
+        crate::reflow::wrapped(ui, |ui| {
+            crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![RichText::new(crate::i18n::tr("monitor.status.circ_bw_overhead"))
                     .strong()
                     .size(12.5)
-                    .color(palette.text_primary),
-            );
-            ui.label(
-                RichText::new(crate::trf!(
+                    .color(palette.text_primary).into()]);
+            crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![RichText::new(crate::trf!(
                     "monitor.status.payload",
                     a0 = format_bytes(total_deliv)
                 ))
                 .size(12.0)
-                .color(dl_color),
-            );
-            ui.separator();
-            ui.label(
-                RichText::new(crate::trf!(
+                .color(dl_color).into()]);
+            crate::widgets::row_texts(ui, crate::widgets::RowSep::Line, vec![RichText::new(crate::trf!(
                     "monitor.status.total_cells",
                     a0 = format_bytes(total_cell)
                 ))
                 .size(12.0)
-                .color(palette.text_primary),
-            );
-            ui.separator();
-            ui.label(
-                RichText::new(crate::trf!(
+                .color(palette.text_primary).into()]);
+            crate::widgets::row_texts(ui, crate::widgets::RowSep::Line, vec![RichText::new(crate::trf!(
                     "monitor.status.protocol_padding_overhead",
                     a0 = format_bytes(overhead_bytes),
                     overhead_pct = format!("{:.1}", overhead_pct)
                 ))
                 .size(12.0)
                 .strong()
-                .color(palette.status_warn),
-            );
-            ui.separator();
-            ui.label(
-                RichText::new(crate::trf!(
+                .color(palette.status_warn).into()]);
+            crate::widgets::row_texts(ui, crate::widgets::RowSep::Line, vec![RichText::new(crate::trf!(
                     "monitor.status.circuit_padding",
                     a0 = if p.circuit_padding_enabled {
                         crate::i18n::tr("monitor.status.on")
@@ -5096,17 +5215,13 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
                     }
                 ))
                 .size(12.0)
-                .color(palette.text_secondary),
-            );
-            ui.separator();
-            ui.label(
-                RichText::new(crate::trf!(
+                .color(palette.text_secondary).into()]);
+            crate::widgets::row_texts(ui, crate::widgets::RowSep::Line, vec![RichText::new(crate::trf!(
                     "monitor.status.conflux_circuits",
                     conflux_count = conflux_count
                 ))
                 .size(12.0)
-                .color(palette.text_secondary),
-            );
+                .color(palette.text_secondary).into()]);
         });
         ui.add_space(4.0);
         let ov_w = ui.available_width().max(120.0);
@@ -5150,24 +5265,24 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
                     .size(15.0),
             );
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
+            crate::reflow::wrapped_controls(ui, |ui| {
                 let mode_str = match p.server_mode {
                     ServerMode::Relay => crate::i18n::tr("monitor.status.relays"),
                     ServerMode::Exit => crate::i18n::tr("monitor.status.exit_relay"),
                     ServerMode::Bridge => crate::i18n::tr("monitor.status.bridge"),
                     ServerMode::None => crate::i18n::tr("monitor.status.off_2"),
                 };
-                ui.label(crate::trf!(
+                crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![crate::trf!(
                     "monitor.status.mode_nickname",
                     mode_str = mode_str,
                     a0 = p.server_nickname
-                ));
+                ).into()]);
                 let ext = if p.server_address.is_empty() {
                     crate::i18n::tr("monitor.status.auto_detect")
                 } else {
                     p.server_address
                 };
-                ui.label(crate::trf!("monitor.status.external_address", ext = ext));
+                crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![crate::trf!("monitor.status.external_address", ext = ext).into()]);
                 if !p.server_address.is_empty()
                     && fluent_flat_text_button_sized(
                         ui,
@@ -5420,7 +5535,7 @@ impl LogFollow {
     }
 }
 
-pub fn render_log(ui: &mut Ui, palette: &FluentPalette, p: LogViewParams<'_>) {
+pub fn render_log(ui: &mut Ui, palette: &FluentPalette, mut p: LogViewParams<'_>) {
     ui.heading(RichText::new(p.t.log).size(22.0).strong());
     ui.add_space(8.0);
 
@@ -5442,50 +5557,56 @@ pub fn render_log(ui: &mut Ui, palette: &FluentPalette, p: LogViewParams<'_>) {
                 })
             })
             .collect();
-        ui.horizontal_wrapped(|ui| {
+        // The log tools are on this row when they fit beside the rest, else in the header
+        // of the list.
+        let level_w = ui.data(|d| d.get_temp::<egui::Vec2>(Id::new("log_level_grp"))).map_or(f32::INFINITY, |s| s.x);
+        let row_w = crate::widgets::segmented_width(ui, &sources) + 8.0 + level_w + 3.0 * ui.spacing().item_spacing.x;
+        let tools_up = row_w + 16.0 + log_tools_width(ui, p.t) <= ui.available_width();
+        crate::reflow::wrapped(ui, |ui| {
             let mut seg = offered.iter().position(|s| s == p.source).unwrap_or(0);
             if crate::widgets::fluent_segmented(ui, palette, Id::new("log_source_seg"), &mut seg, &sources) {
                 *p.source = offered[seg];
             }
             ui.add_space(8.0);
-            crate::widgets::row_label_hint(
-                ui,
-                palette,
-                p.t.lbl_log_level,
-                &crate::trf!("monitor.log.level_filter_hint", level = log_level_label(p.t, p.tor_log_level)),
-            );
-            // "Info" and "Debug" lines exist only when Tor logs at that level.
-            let verbose = match p.tor_log_level {
-                "debug" => 2,
-                "info" => 1,
-                _ => 0,
-            };
-            let mut levels = vec![
-                ("ALL".to_string(), p.t.lvl_all),
-                ("err".to_string(), p.t.lvl_err),
-                ("warn".to_string(), p.t.lvl_warn),
-                ("notice".to_string(), p.t.lvl_notice),
-            ];
-            if verbose >= 1 {
-                levels.push(("info".to_string(), p.t.lvl_info));
-            }
-            if verbose >= 2 {
-                levels.push(("debug".to_string(), p.t.lvl_debug));
-            }
-            levels.push(("tcp".to_string(), crate::i18n::tr("monitor.log.level_panel")));
-            if !levels.iter().any(|(v, _)| v.eq_ignore_ascii_case(p.level_filter)) {
-                *p.level_filter = "ALL".to_string();
-            }
-            fluent_dropdown(
-                ui,
-                palette,
-                Id::new("log_level_filter_dd"),
-                p.level_filter,
-                &levels,
-                100.0,
-            );
+            crate::widgets::row_group(ui, Id::new("log_level_grp"), |ui| {
+                crate::widgets::row_label_hint(ui, palette,
+                    p.t.lbl_log_level,
+                    &crate::trf!("monitor.log.level_filter_hint", level = log_level_label(p.t, p.tor_log_level)),
+                );
+                // "Info" and "Debug" lines exist only when Tor logs at that level.
+                let verbose = match p.tor_log_level {
+                    "debug" => 2,
+                    "info" => 1,
+                    _ => 0,
+                };
+                let mut levels = vec![
+                    ("ALL".to_string(), p.t.lvl_all),
+                    ("err".to_string(), p.t.lvl_err),
+                    ("warn".to_string(), p.t.lvl_warn),
+                    ("notice".to_string(), p.t.lvl_notice),
+                ];
+                if verbose >= 1 {
+                    levels.push(("info".to_string(), p.t.lvl_info));
+                }
+                if verbose >= 2 {
+                    levels.push(("debug".to_string(), p.t.lvl_debug));
+                }
+                levels.push(("tcp".to_string(), crate::i18n::tr("monitor.log.level_panel")));
+                if !levels.iter().any(|(v, _)| v.eq_ignore_ascii_case(p.level_filter)) {
+                    *p.level_filter = "ALL".to_string();
+                }
+                fluent_dropdown(ui, palette, Id::new("log_level_filter_dd"),
+                    p.level_filter,
+                    &levels,
+                    100.0,
+                );
+            });
             // The search field is in the title bar.
-            fluent_checkbox(ui, palette, p.auto_scroll, p.t.lbl_auto_scroll);
+            if tools_up {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    log_tools(ui, palette, &mut p, false);
+                });
+            }
         });
         ui.add_space(6.0);
 
@@ -5559,6 +5680,7 @@ pub fn render_log(ui: &mut Ui, palette: &FluentPalette, p: LogViewParams<'_>) {
         let scroll = follow.step(*p.auto_scroll, shown, at_bottom, now);
         ui.data_mut(|d| d.insert_temp(follow_id, follow));
         let mut last_row_bottom: Option<(f32, f32)> = None;
+        let mut header_free = egui::Rect::NOTHING;
         let level_order = ["all", "err", "warn", "notice", "info", "debug", "tcp"].iter().position(|l| *l == lf).unwrap_or(0);
         let mut anim = crate::list_anim::ListAnim::begin(
             ui.ctx(),
@@ -5600,64 +5722,16 @@ pub fn render_log(ui: &mut Ui, palette: &FluentPalette, p: LogViewParams<'_>) {
                 h.col(|ui| {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.label(RichText::new(crate::i18n::tr("monitor.log.message")).strong());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let opts_resp = draw_ellipsis_button(ui, palette, Id::new("log_opts_btn"))
-                                .on_hover_text(crate::i18n::tr("monitor.log.log_display_clearing_options"));
-                            let popup_id = Id::new("log_opts_popup");
-                            if opts_resp.clicked() {
-                                ui.memory_mut(|m| m.toggle_popup(popup_id));
-                            }
-                            fluent_popup_below(
-                                ui,
-                                palette,
-                                popup_id,
-                                &opts_resp,
-                                180.0,
-                                |ui| {
-                                    ui.set_min_width(160.0);
-                                    fluent_checkbox(
-                                        ui,
-                                        palette,
-                                        p.word_wrap,
-                                        crate::i18n::tr("monitor.log.word_wrap"),
-                                    );
-                                    fluent_checkbox(ui, palette, p.limit_lines, p.t.opt_limit_log_lines);
-                                    if !p.write_file {
-                                        *p.auto_clear_on_start = true;
-                                    }
-                                    ui.add_enabled_ui(p.write_file, |ui| {
-                                        fluent_checkbox(ui, palette, p.auto_clear_on_start, p.t.opt_auto_clear_log)
-                                            .on_disabled_hover_text(crate::i18n::tr("monitor.log.without_write_log_file_log_lives"));
-                                    });
-                                },
-                            );
-                            if draw_flat_tool_button(
-                                ui,
-                                palette,
-                                Id::new("log_clear_btn"),
-                                ToolIcon::Trash,
-                                p.t.btn_clear,
-                                true,
-                                14.5,
-                            )
-                            .clicked()
-                            {
-                                *p.on_clear = true;
-                            }
-                            if draw_flat_tool_button(
-                                ui,
-                                palette,
-                                Id::new("log_copy_all_btn"),
-                                ToolIcon::Copy,
-                                p.t.btn_copy_all,
-                                true,
-                                14.5,
-                            )
-                            .clicked()
-                            {
-                                ui.ctx().copy_text(p.logs.join("\n"));
-                            }
-                        });
+                        let cell = ui.max_rect();
+                        let mut free = egui::Rect::from_min_max(egui::pos2(ui.cursor().left(), cell.top()), cell.max);
+                        if !tools_up {
+                            // A narrow column has room for the icons only.
+                            let icons_only = ui.available_width() < log_tools_width(ui, p.t) + 8.0;
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                free.max.x = log_tools(ui, palette, &mut p, icons_only).left();
+                            });
+                        }
+                        header_free = free;
                     });
                 });
             })
@@ -5740,21 +5814,104 @@ pub fn render_log(ui: &mut Ui, palette: &FluentPalette, p: LogViewParams<'_>) {
             });
         let at_bottom_now = shown == 0 || last_row_bottom.is_some_and(|(b, clip)| b <= clip + 3.0);
         ui.data_mut(|d| d.insert_temp(bottom_id, at_bottom_now));
-        // Number of entries in the top right corner of the list (stays put while scrolling).
-        let r = egui::Rect::from_min_max(
-            egui::pos2(ui.max_rect().left(), list_top + HEADER_H + 4.0),
-            egui::pos2(ui.max_rect().right(), ui.cursor().top()),
-        );
+        // Number of entries at the right end of the header; without room there, in the top
+        // right corner of the list (stays put while scrolling).
         let galley = ui.painter().layout_no_wrap(
             crate::trf!("monitor.log.entries", a0 = shown),
             egui::FontId::proportional(12.0),
             palette.text_secondary,
         );
-        let pos = egui::pos2(r.right() - galley.size().x - 18.0, r.top() + 4.0);
-        let bg = egui::Rect::from_min_size(pos, galley.size()).expand2(egui::vec2(6.0, 2.0));
-        ui.painter().rect_filled(bg, 4.0, palette.bg_card.gamma_multiply(0.92));
+        let start = crate::reflow::begin(ui);
+        let (pos, in_header) = log_count_pos(
+            galley.size(),
+            header_free,
+            egui::pos2(ui.max_rect().right(), list_top + HEADER_H),
+        );
+        let area = egui::Rect::from_min_size(pos, galley.size());
+        if !in_header {
+            ui.painter().rect_filled(area.expand2(egui::vec2(6.0, 2.0)), 4.0, palette.bg_card.gamma_multiply(0.92));
+        }
         ui.painter().galley(pos, galley, palette.text_secondary);
+        crate::reflow::end_in_card(ui, Id::new("log_count"), start, area);
     });
+}
+
+/// Where the number of entries goes: in the free part of the header when it fits, else
+/// just below the header. True: in the header. `corner`: the header's bottom right corner.
+fn log_count_pos(size: egui::Vec2, header_free: egui::Rect, corner: egui::Pos2) -> (egui::Pos2, bool) {
+    if header_free.is_positive() && header_free.width() >= size.x + 32.0 {
+        (egui::pos2(header_free.right() - size.x - 12.0, header_free.center().y - size.y * 0.5), true)
+    } else {
+        (egui::pos2(corner.x - size.x - 18.0, corner.y + 8.0), false)
+    }
+}
+
+/// Width of [`log_tools`] with its texts.
+fn log_tools_width(ui: &Ui, t: &Texts) -> f32 {
+    let button = |s: &str| {
+        let font = egui::FontId::proportional(14.5);
+        ui.painter().layout_no_wrap(s.to_string(), font, Color32::WHITE).size().x + 43.0
+    };
+    button(t.btn_copy_all) + button(t.btn_clear) + 28.0 + 2.0 * ui.spacing().item_spacing.x
+}
+
+/// Copy, clear and the "…" menu of the log, from the right end of a row leftwards.
+/// Returns the area they take.
+fn log_tools(ui: &mut Ui, palette: &FluentPalette, p: &mut LogViewParams<'_>, icons_only: bool) -> egui::Rect {
+    crate::reflow::group(ui, Id::new("log_tools"), true, |ui| {
+        let tool_label = |s: &'static str| if icons_only { "" } else { s };
+        let opts_resp = draw_ellipsis_button(ui, palette, Id::new("log_opts_btn"))
+            .on_hover_text(crate::i18n::tr("monitor.log.log_display_clearing_options"));
+        let mut area = opts_resp.rect;
+        let popup_id = Id::new("log_opts_popup");
+        if opts_resp.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup_id));
+        }
+        fluent_popup_below(ui, palette, popup_id, &opts_resp, 180.0, |ui| {
+            ui.set_min_width(160.0);
+            fluent_checkbox(ui, palette, p.auto_scroll, p.t.lbl_auto_scroll);
+            fluent_checkbox(ui, palette, p.word_wrap, crate::i18n::tr("monitor.log.word_wrap"));
+            fluent_checkbox(ui, palette, p.limit_lines, p.t.opt_limit_log_lines);
+            if !p.write_file {
+                *p.auto_clear_on_start = true;
+            }
+            ui.add_enabled_ui(p.write_file, |ui| {
+                fluent_checkbox(ui, palette, p.auto_clear_on_start, p.t.opt_auto_clear_log)
+                    .on_disabled_hover_text(crate::i18n::tr("monitor.log.without_write_log_file_log_lives"));
+            });
+        });
+        let clear = draw_flat_tool_button(ui, palette, Id::new("log_clear_btn"), ToolIcon::Trash, tool_label(p.t.btn_clear), true, 14.5)
+            .on_hover_text(p.t.btn_clear);
+        if clear.clicked() {
+            *p.on_clear = true;
+        }
+        area = area.union(clear.rect);
+        let copy = draw_flat_tool_button(ui, palette, Id::new("log_copy_all_btn"), ToolIcon::Copy, tool_label(p.t.btn_copy_all), true, 14.5)
+            .on_hover_text(p.t.btn_copy_all);
+        if copy.clicked() {
+            ui.ctx().copy_text(p.logs.join("\n"));
+        }
+        area = area.union(copy.rect);
+        (area, area)
+    })
+}
+
+#[cfg(test)]
+mod log_header_tests {
+    use super::*;
+    use egui::{pos2, vec2, Rect};
+
+    #[test]
+    fn the_number_of_entries_moves_below_a_header_without_room() {
+        let size = vec2(80.0, 14.0);
+        let corner = pos2(600.0, 128.0);
+        let header = |w: f32| Rect::from_min_max(pos2(600.0 - w, 100.0), corner);
+        let (pos, up) = log_count_pos(size, header(200.0), corner);
+        assert!(up && pos.y > 100.0 && pos.y + size.y < 128.0 && pos.x + size.x < 600.0);
+        let (pos, up) = log_count_pos(size, header(100.0), corner);
+        assert!(!up && pos.y >= 128.0 && pos.x + size.x < 600.0);
+        assert!(!log_count_pos(size, Rect::NOTHING, corner).1);
+    }
 }
 
 /// The level tag of a log line in the interface language (unknown tags as written).
@@ -5780,6 +5937,9 @@ fn log_level_label<'a>(t: &Texts, level: &'a str) -> std::borrow::Cow<'a, str> {
 fn log_kind_label(kind: &str) -> &str {
     match kind {
         "NETWORK_LIVENESS" => crate::i18n::tr("monitor.log.level_network"),
+        "STATUS_CLIENT" => crate::i18n::tr("monitor.log.kind_client"),
+        "STATUS_SERVER" => crate::i18n::tr("monitor.log.kind_server"),
+        "STATUS_GENERAL" => crate::i18n::tr("monitor.log.kind_general"),
         _ => kind,
     }
 }
@@ -5801,7 +5961,7 @@ fn classify_program(path: &str, is_tor_browser: bool) -> String {
 
 /// [`classify_program`] for a stream's program; Tor Browser's firefox.exe has the
 /// `TorBrowser` folder beside it (checked once per path).
-fn program_label(path: &str) -> String {
+pub(crate) fn program_label(path: &str) -> String {
     thread_local! {
         static TB: std::cell::RefCell<std::collections::HashMap<String, bool>> = Default::default();
     }
@@ -5921,23 +6081,31 @@ fn yes_no(v: Option<bool>, yes: &str, no: &str) -> String {
     }
 }
 
+/// From this card width on, the traffic gauge and the share bar are on one row; below it
+/// they are stacked and centred.
+const TRAFFIC_ROW_MIN_W: f32 = 540.0;
+
 /// Tor version check (part of the health card): local version, consensus verdict,
 /// latest release and the manual check button.
 fn render_version_section(ui: &mut Ui, palette: &FluentPalette, p: &mut StatusViewParams<'_>) {
-    ui.horizontal(|ui| {
-        let ch = match p.release_channel {
-            TorReleaseChannel::Stable => "Stable",
-            TorReleaseChannel::Alpha => "Alpha",
-        };
-        ui.label(
-            RichText::new(crate::trf!(
-                "monitor.version_section.tor_version_security_check",
-                ch = ch
-            ))
-            .strong()
-            .size(15.0),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    let ch = match p.release_channel {
+        TorReleaseChannel::Stable => "Stable",
+        TorReleaseChannel::Alpha => "Alpha",
+    };
+    crate::widgets::text_and_controls(
+        ui,
+        Id::new("status_tor_ver_row"),
+        |ui| {
+            ui.label(
+                RichText::new(crate::trf!(
+                    "monitor.version_section.tor_version_security_check",
+                    ch = ch
+                ))
+                .strong()
+                .size(15.0),
+            );
+        },
+        |ui| {
             if fluent_flat_text_button(
                 ui,
                 palette,
@@ -5949,8 +6117,8 @@ fn render_version_section(ui: &mut Ui, palette: &FluentPalette, p: &mut StatusVi
             {
                 *p.on_check_update = true;
             }
-        });
-    });
+        },
+    );
     ui.add_space(4.0);
     let has_local_tor = p.version_check.current_version.is_some();
     let cur_str = p
@@ -5977,7 +6145,7 @@ fn render_version_section(ui: &mut Ui, palette: &FluentPalette, p: &mut StatusVi
     match (vc.latest_expert_bundle_tor, has_local_tor) {
         (Some(latest_eb_tor), false) => {
             let eb_ver = vc.latest_expert_bundle.as_deref().unwrap_or("?");
-            ui.horizontal_wrapped(|ui| {
+            crate::reflow::wrapped(ui, |ui| {
                 ui.colored_label(palette.status_warn, crate::i18n::tr("monitor.version_section.local_tor_exe_not_found_so"));
                 bundle_link(ui, format!("{eb_ver} (tor {latest_eb_tor})"), palette.accent);
             });
@@ -5987,7 +6155,7 @@ fn render_version_section(ui: &mut Ui, palette: &FluentPalette, p: &mut StatusVi
             // (the consensus) still recommends it.
             let eb_ver = vc.latest_expert_bundle.as_deref().unwrap_or("?");
             let new_ver = crate::trf!("monitor.version_section.new_version_tor", eb_ver = eb_ver, latest_eb_tor = latest_eb_tor);
-            ui.horizontal_wrapped(|ui| match (vc.update_available, rec) {
+            crate::reflow::wrapped(ui, |ui| match (vc.update_available, rec) {
                 (_, Some(false)) => {
                     ui.colored_label(palette.status_err, crate::i18n::tr("monitor.version_section.not_recommended_update"));
                     bundle_link(ui, new_ver, palette.status_err);
@@ -6065,44 +6233,42 @@ fn render_health_summary(ui: &mut Ui, palette: &FluentPalette, p: &StatusViewPar
         .values()
         .filter(|c| c.status == tcp_core::models::CircuitStatus::Built)
         .count();
-    let item = |ui: &mut Ui, k: &str, v: String, col: Color32| {
-        ui.label(RichText::new(k).size(12.5).color(palette.text_secondary));
-        ui.label(RichText::new(v).size(12.5).color(col));
+    let dot = crate::widgets::RowSep::Dot(palette.text_secondary);
+    let item = |ui: &mut Ui, sep: crate::widgets::RowSep, k: &str, v: String, col: Color32| {
+        let (k, v) = (RichText::new(k).size(12.5).color(palette.text_secondary), RichText::new(v).size(12.5).color(col));
+        crate::widgets::row_texts(ui, sep, vec![k.into(), v.into()]);
     };
-    let sep = |ui: &mut Ui| {
-        ui.label(RichText::new("·").size(12.5).color(palette.text_secondary));
-    };
-    ui.horizontal_wrapped(|ui| {
+    crate::reflow::wrapped(ui, |ui| {
         let net_col = if h.network_live == Some(false) { palette.status_err } else { palette.text_primary };
         item(
             ui,
+            crate::widgets::RowSep::None,
             crate::i18n::tr("monitor.health_card.network"),
             yes_no(h.network_live, crate::i18n::tr("monitor.health_card.up"), crate::i18n::tr("monitor.health_card.down")),
             net_col,
         );
-        sep(ui);
         let circ_col = if h.circuit_established == Some(false) { palette.status_warn } else { palette.text_primary };
         item(
             ui,
+            dot,
             crate::i18n::tr("monitor.health_card.circuits_usable"),
             yes_no(h.circuit_established, crate::i18n::tr("monitor.health_card.yes"), crate::i18n::tr("monitor.health_card.no")),
             circ_col,
         );
-        sep(ui);
         item(
             ui,
+            dot,
             crate::i18n::tr("monitor.health_card.built_circuits"),
             crate::trf!("monitor.health_card.sum_count", n = built),
             palette.text_primary,
         );
-        sep(ui);
         item(
             ui,
+            dot,
             crate::i18n::tr("monitor.health_card.streams"),
             crate::trf!("monitor.health_card.text_3", open_streams = p.streams.len()),
             palette.text_primary,
         );
-        sep(ui);
         let vc = p.version_check;
         let (txt, col) = match vc.current_version {
             None => (crate::i18n::tr("monitor.health_card.sum_ver_missing").to_string(), palette.status_warn),
@@ -6112,7 +6278,7 @@ fn render_health_summary(ui: &mut Ui, palette: &FluentPalette, p: &StatusViewPar
             Some(v) if vc.update_available => (crate::trf!("monitor.health_card.sum_ver_update", v = v), palette.status_warn),
             Some(v) => (crate::trf!("monitor.health_card.sum_ver_ok", v = v), palette.status_ok),
         };
-        ui.label(RichText::new(txt).size(12.5).color(col));
+        crate::widgets::row_texts(ui, dot, vec![RichText::new(txt).size(12.5).color(col).into()]);
     });
 }
 
@@ -6158,14 +6324,8 @@ fn render_health_card(ui: &mut Ui, palette: &FluentPalette, p: &mut StatusViewPa
                 .size(15.0),
             );
             if let Some(t) = &h.updated_at {
-                ui.label(
-                    RichText::new(crate::trf!(
-                        "monitor.health_card.reported_by_tor_at_updated_every",
-                        t = t
-                    ))
-                    .size(12.0)
-                    .color(palette.text_secondary),
-                );
+                let note = crate::trf!("monitor.health_card.reported_by_tor_at_updated_every", t = t);
+                crate::widgets::heading_note(ui, &note, 12.0, palette.text_secondary, 28.0);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
@@ -6644,13 +6804,26 @@ fn render_circuit_map_card(ui: &mut Ui, palette: &FluentPalette, p: &StatusViewP
             .zip(view_counts)
             .map(|(v, n)| format!("{} {n}", crate::i18n::tr(v.label_key())))
             .collect();
-        ui.horizontal_wrapped(|ui| {
+        let refs: Vec<&str> = view_labels.iter().map(String::as_str).collect();
+        let seg_w = crate::widgets::segmented_width(ui, &refs);
+        let mut idx = CircuitView::ALL.iter().position(|v| *v == map_view).unwrap_or(3);
+        let mut choose_view = |ui: &mut Ui| {
+            if crate::widgets::fluent_segmented(ui, palette, Id::new("map_circ_view_seg"), &mut idx, &refs) {
+                map_view = CircuitView::ALL[idx];
+                ui.ctx().data_mut(|d| d.insert_temp(map_view_id, map_view));
+            }
+        };
+        let mut chosen_beside_title = false;
+        crate::reflow::wrapped(ui, |ui| {
             ui.spacing_mut().interact_size.y = 28.0;
             centered_row_widget(ui, 28.0, |ui| {
-                ui.label(
-                    RichText::new(crate::i18n::tr("monitor.circuit_map_card.circuit_map"))
-                        .strong()
-                        .size(15.0),
+                crate::widgets::title_hint(
+                    ui,
+                    palette,
+                    crate::i18n::tr("monitor.circuit_map_card.circuit_map"),
+                    15.0,
+                    true,
+                    crate::i18n::tr("monitor.circuit_map_card.each_line_one_built_circuit_one"),
                 );
             });
             centered_row_widget(ui, 28.0, |ui| {
@@ -6664,31 +6837,15 @@ fn render_circuit_map_card(ui: &mut Ui, palette: &FluentPalette, p: &StatusViewP
                     .color(palette.text_secondary),
                 );
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let refs: Vec<&str> = view_labels.iter().map(String::as_str).collect();
-                let mut idx = CircuitView::ALL
-                    .iter()
-                    .position(|v| *v == map_view)
-                    .unwrap_or(3);
-                if crate::widgets::fluent_segmented(
-                    ui,
-                    palette,
-                    Id::new("map_circ_view_seg"),
-                    &mut idx,
-                    &refs,
-                ) {
-                    map_view = CircuitView::ALL[idx];
-                    ui.ctx().data_mut(|d| d.insert_temp(map_view_id, map_view));
-                }
-            });
+            if ui.available_size_before_wrap().x >= seg_w {
+                chosen_beside_title = true;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), &mut choose_view);
+            }
         });
-        ui.label(
-            RichText::new(crate::i18n::tr(
-                "monitor.circuit_map_card.each_line_one_built_circuit_one",
-            ))
-            .size(11.5)
-            .color(palette.text_secondary),
-        );
+        if !chosen_beside_title {
+            // No room beside the title: a row of its own, in the middle.
+            crate::widgets::centered_row(ui, Id::new("map_circ_view_row"), &mut choose_view);
+        }
         // Legend: while no circuit is pointed at it explains the dot colours; while one
         // is (last frame's state), the role icons its nodes are drawn with.
         let circuit_pointed = ui.ctx().data(|d| {
@@ -6699,7 +6856,7 @@ fn render_circuit_map_card(ui: &mut Ui, palette: &FluentPalette, p: &StatusViewP
                     .flatten()
                     .is_some()
         });
-        ui.horizontal_wrapped(|ui| {
+        crate::reflow::wrapped(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             for (kind, key, dot_key) in [
                 (1u8, "monitor.circuit_map_card.legend_guard", "monitor.circuit_map_card.legend_guard"),
@@ -6707,24 +6864,26 @@ fn render_circuit_map_card(ui: &mut Ui, palette: &FluentPalette, p: &StatusViewP
                 (3u8, "monitor.circuit_map_card.legend_exit", "monitor.circuit_map_card.legend_exit"),
                 (4u8, "monitor.circuit_map_card.legend_rendezvous", "monitor.circuit_map_card.legend_rendezvous"),
             ] {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(22.0, 20.0), egui::Sense::hover());
-                if circuit_pointed {
-                    crate::views::icons::paint_role_badge(ui.painter(), palette, r.center(), kind);
-                } else {
-                    // The dots as drawn on the map: guard, exit and rendezvous in their own
-                    // colours; a middle relay in its circuit's line colour.
-                    let c = r.center();
-                    let col = match kind {
-                        1 => guard_col,
-                        3 => exit_col,
-                        4 => rend_col,
-                        _ => palette.text_secondary,
-                    };
-                    ui.painter().circle_filled(c, 5.2, col.gamma_multiply(0.25));
-                    ui.painter().circle_filled(c, 3.2, col);
-                }
-                let label = crate::i18n::tr(if circuit_pointed { key } else { dot_key });
-                ui.label(RichText::new(label).size(11.5).color(palette.text_secondary));
+                crate::widgets::row_group(ui, Id::new(("map_legend", kind)), |ui| {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(22.0, 20.0), egui::Sense::hover());
+                    if circuit_pointed {
+                        crate::views::icons::paint_role_badge(ui.painter(), palette, r.center(), kind);
+                    } else {
+                        // The dots as drawn on the map: guard, exit and rendezvous in their own
+                        // colours; a middle relay in its circuit's line colour.
+                        let c = r.center();
+                        let col = match kind {
+                            1 => guard_col,
+                            3 => exit_col,
+                            4 => rend_col,
+                            _ => palette.text_secondary,
+                        };
+                        ui.painter().circle_filled(c, 5.2, col.gamma_multiply(0.25));
+                        ui.painter().circle_filled(c, 3.2, col);
+                    }
+                    let label = crate::i18n::tr(if circuit_pointed { key } else { dot_key });
+                    ui.label(RichText::new(label).size(11.5).color(palette.text_secondary));
+                });
                 ui.add_space(8.0);
             }
         });
@@ -7954,6 +8113,65 @@ fn draw_circuit_tags(ui: &mut Ui, palette: &FluentPalette, c: &CircuitInfo) -> b
 const CIRC_DETAIL_H: f32 = 120.0;
 const CIRC_DETAIL_H_RANGE: (f32, f32) = (72.0, 600.0);
 
+/// Space between the two columns of the streams and sites card: the dividing line with
+/// 12 px on each side.
+const CIRC_DETAIL_GUTTER: f32 = 25.0;
+/// Least width of the left column at which the streams table is still readable.
+const CIRC_DETAIL_MIN_LEFT: f32 = 400.0;
+
+/// Widths of the two columns in a card this wide, or `None` when the streams table
+/// would not fit its column: the card then shows one of them at a time.
+fn circ_detail_columns(avail: f32) -> Option<(f32, f32)> {
+    let left = ((avail - CIRC_DETAIL_GUTTER) * 0.52).floor();
+    (left >= CIRC_DETAIL_MIN_LEFT).then_some((left, avail - CIRC_DETAIL_GUTTER - left))
+}
+
+/// Column widths of the selected circuit's streams table: source, destination, status,
+/// downloaded, uploaded.
+fn sel_stream_columns(w: f32) -> [f32; 5] {
+    let scale = (w / 500.0).clamp(0.65, 1.0);
+    let source = (110.0 * scale).floor();
+    let status = (84.0 * scale).floor();
+    // Room for "888.88 MB".
+    let bytes = 62.0;
+    let dest = (w - (source + status + 2.0 * bytes) - SEL_STREAM_REST_W).max(56.0);
+    [source, dest, status, bytes, bytes]
+}
+
+/// What the streams table needs besides its columns: the close button, the gaps and the
+/// scroll bar.
+const SEL_STREAM_REST_W: f32 = 26.0 + 5.0 * 4.0 + 18.0;
+
+/// What the overview of all streams needs besides its columns: the scroll bar.
+const ALL_STREAMS_REST_W: f32 = 18.0;
+
+/// Column widths of the overview of all streams in a card this wide, `gap` between the
+/// columns: source, destination, type, downloaded, uploaded.
+fn all_stream_columns(w: f32, gap: f32) -> [f32; 5] {
+    let scale = (w / 540.0).clamp(0.7, 1.0);
+    let [source, kind] = [150.0, 68.0].map(|c: f32| (c * scale).floor());
+    // Room for "888.88 MB".
+    let bytes = (72.0 * scale).floor().max(64.0);
+    let dest = (w - (source + kind + 2.0 * bytes) - 4.0 * gap - ALL_STREAMS_REST_W).max(80.0);
+    [source, dest, kind, bytes, bytes]
+}
+
+/// What a row of the active circuits list needs besides its columns: the row's margins,
+/// the gaps and the arrow at the right end.
+const CIRCUIT_ROW_REST_W: f32 = 72.0;
+
+/// Column widths of the active circuits list in a card this wide: number, tags, exit
+/// country, purpose, downloaded, uploaded, streams.
+fn circuit_list_columns(avail: f32) -> [f32; 7] {
+    let usable = (avail - CIRCUIT_ROW_REST_W).max(180.0);
+    let scale = (usable / 540.0).clamp(0.40, 1.0);
+    let [id, tags, cc] = [(34.0, 30.0), (72.0, 46.0), (98.0, 60.0)].map(|(w, least): (f32, f32)| (w * scale).max(least));
+    // Room for "888.88 MB" and for the heading of the streams column.
+    let (bytes, streams) = (62.0, (34.0 * scale).max(28.0));
+    let purpose = (usable - id - tags - cc - 2.0 * bytes - streams).max(60.0);
+    [id, tags, cc, purpose, bytes, bytes, streams]
+}
+
 /// Handle (a short bar) that resizes the content above it when dragged up or down.
 fn resize_grip(ui: &mut Ui, palette: &FluentPalette) -> egui::Response {
     let (rect, resp) =
@@ -7977,16 +8195,28 @@ fn detail_column_heading(
     status: Option<RichText>,
     right: impl FnOnce(&mut Ui),
 ) {
+    detail_column_heading_row(ui, palette, right, |ui| {
+        if !title.is_empty() {
+            ui.add(egui::Label::new(RichText::new(title).size(13.5).strong()).truncate());
+        }
+        if let Some(status) = status {
+            ui.add(egui::Label::new(status).truncate());
+        }
+    });
+}
+
+/// Row of [`detail_column_heading`] with any content on the left.
+fn detail_column_heading_row(
+    ui: &mut Ui,
+    palette: &FluentPalette,
+    right: impl FnOnce(&mut Ui),
+    left: impl FnOnce(&mut Ui),
+) {
     let w = ui.available_width();
     ui.allocate_ui_with_layout(egui::vec2(w, 28.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.set_min_size(egui::vec2(w, 28.0));
         right(ui);
-        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.add(egui::Label::new(RichText::new(title).size(13.5).strong()).truncate());
-            if let Some(status) = status {
-                ui.add(egui::Label::new(status).truncate());
-            }
-        });
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), left);
     });
     crate::widgets::fluent_subcard_divider(ui, palette);
 }
@@ -7997,23 +8227,13 @@ pub fn render_circuits(ui: &mut Ui, palette: &FluentPalette, p: CircuitsViewPara
 
     // What circuits, streams and traffic splitting are, plus network maintenance.
     fluent_card(ui, palette, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().interact_size.y = 28.0;
-            let text_w = (ui.available_width() - 130.0).max(160.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(text_w, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(crate::i18n::tr("monitor.circuits_intro.summary"))
-                                .size(12.5),
-                        )
-                        .wrap(),
-                    );
-                },
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        crate::widgets::text_and_controls(
+            ui,
+            Id::new("circ_intro_row"),
+            |ui| {
+                ui.add(egui::Label::new(RichText::new(crate::i18n::tr("monitor.circuits_intro.summary")).size(12.5)).wrap());
+            },
+            |ui| {
                 if draw_flat_tool_button(
                     ui,
                     palette,
@@ -8028,8 +8248,8 @@ pub fn render_circuits(ui: &mut Ui, palette: &FluentPalette, p: CircuitsViewPara
                 {
                     *p.diag_action = crate::diagnostics::DiagAction::OpenWizard;
                 }
-            });
-        });
+            },
+        );
         ui.add_space(4.0);
         fluent_setting_expander_row(
             ui,
@@ -8247,18 +8467,24 @@ pub fn render_circuits(ui: &mut Ui, palette: &FluentPalette, p: CircuitsViewPara
                 });
                 clicked
             };
-            // Gap between the columns: the dividing line with 12 px on each side.
-            let gutter = 25.0_f32;
-            let left_w = ((avail - gutter) * 0.52).floor();
-            let right_w = avail - gutter - left_w;
-            let column = egui::Layout::top_down(egui::Align::Min);
-            let cols = ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.allocate_ui_with_layout(egui::vec2(left_w, 0.0), column, |ui| {
+            // Side by side when both fit; otherwise one at a time, chosen with the pills,
+            // which then carry the titles.
+            let columns = circ_detail_columns(avail);
+            let single = columns.is_none();
+            let streams_title = format!("{} ({})", p.t.card_sel_circ_streams, circ_streams.len());
+            let sites_title = format!("{} ({})", crate::i18n::tr("monitor.sites.title"), sites.len());
+            let sites_help = |ui: &mut Ui| {
+                let tip = crate::i18n::tr("monitor.sites.hint");
+                let (mark, mark_resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                crate::widgets::paint_help_mark(ui.painter(), mark.center(), mark_resp.hovered());
+                crate::widgets::pinned_hint(ui.ctx(), Id::new("circ_sites_help"), mark, tip);
+                mark_resp.outer_tip(tip);
+            };
+            let mut streams_column = |ui: &mut Ui, left_w: f32| {
                     ui.set_width(left_w);
                     let gap = 4.0_f32;
                     ui.spacing_mut().item_spacing.x = gap;
-                    let title = format!("{} ({})", p.t.card_sel_circ_streams, circ_streams.len());
+                    let title = if single { "" } else { streams_title.as_str() };
                     let status = selected_circ.map(|sc| {
                         if *p.manual_selection {
                             RichText::new(crate::trf!("monitor.circuits.circuit_pinned_manually", a0 = sc.id))
@@ -8271,7 +8497,8 @@ pub fn render_circuits(ui: &mut Ui, palette: &FluentPalette, p: CircuitsViewPara
                                 .color(palette.text_secondary)
                         }
                     });
-                    detail_column_heading(ui, palette, &title, status, |ui| {
+                    if !single || selected_circ.is_some() {
+                    detail_column_heading(ui, palette, title, status, |ui| {
                         let Some(sc) = selected_circ else { return };
                         if fluent_flat_text_button_sized(
                             ui,
@@ -8300,12 +8527,8 @@ pub fn render_circuits(ui: &mut Ui, palette: &FluentPalette, p: CircuitsViewPara
                             *p.selected_circuit_id = None;
                         }
                     });
-                    let scale = (left_w / 430.0).clamp(0.65, 1.0);
-                    let cs = (110.0 * scale).floor();
-                    let c1 = (84.0 * scale).floor();
-                    let c2 = (64.0 * scale).max(50.0).floor();
-                    let c3 = c2;
-                    let c0 = (left_w - (cs + c1 + c2 + c3 + action_col_w) - 5.0 * gap - 18.0).max(56.0);
+                    }
+                    let [cs, c0, c1, c2, c3] = sel_stream_columns(left_w);
                     // Another circuit selected: its streams slide in.
                     let sel_keys: Vec<u64> = circ_streams.iter().map(|s| crate::list_anim::key(&s.id)).collect();
                     let mut anim = crate::list_anim::ListAnim::begin(
@@ -8317,8 +8540,7 @@ pub fn render_circuits(ui: &mut Ui, palette: &FluentPalette, p: CircuitsViewPara
                         24.0,
                         || sel_keys.clone(),
                     );
-                    TableBuilder::new(ui)
-                                .id_salt("sel_circ_streams_tbl")
+                    crate::widgets::table_for_width(ui, "sel_circ_streams_tbl", left_w)
                                 .striped(true)
                                 .resizable(true)
                                 .auto_shrink(false)
@@ -8396,20 +8618,14 @@ pub fn render_circuits(ui: &mut Ui, palette: &FluentPalette, p: CircuitsViewPara
 });
                                     });
                                 });
-                });
-                ui.add_space(gutter);
-                ui.allocate_ui_with_layout(egui::vec2(right_w, 0.0), column, |ui| {
+            };
+            let sites_column = |ui: &mut Ui, right_w: f32, body_h: f32| {
                     ui.set_width(right_w);
                     let gap = 4.0_f32;
                     ui.spacing_mut().item_spacing.x = gap;
-                    let title = format!("{} ({})", crate::i18n::tr("monitor.sites.title"), sites.len());
-                    detail_column_heading(ui, palette, &title, None, |ui| {
-                        let tip = crate::i18n::tr("monitor.sites.hint");
-                        let (mark, mark_resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
-                        crate::widgets::paint_help_mark(ui.painter(), mark.center(), mark_resp.hovered());
-                        crate::widgets::pinned_hint(ui.ctx(), Id::new("circ_sites_help"), mark, tip);
-                        mark_resp.on_hover_text(tip);
-                    });
+                    if !single {
+                        detail_column_heading(ui, palette, &sites_title, None, sites_help);
+                    }
                     if sites.is_empty() {
                         ui.add_space(6.0);
                         ui.add(
@@ -8427,8 +8643,7 @@ pub fn render_circuits(ui: &mut Ui, palette: &FluentPalette, p: CircuitsViewPara
                     let s_site_w = (s_rem * 0.45).floor().max(60.0);
                     let s_circ_w = (s_rem - s_site_w).max(60.0);
                             let entries: Vec<_> = sites.into_iter().collect();
-                            TableBuilder::new(ui)
-                                .id_salt("site_circuits_tbl")
+                            crate::widgets::table_for_width(ui, "site_circuits_tbl", right_w)
                                 .striped(true)
                                 .resizable(false)
                                 .auto_shrink(false)
@@ -8493,14 +8708,53 @@ pub fn render_circuits(ui: &mut Ui, palette: &FluentPalette, p: CircuitsViewPara
                                         });
                                     });
                                 });
+            };
+            if let Some((left_w, right_w)) = columns {
+                let column = egui::Layout::top_down(egui::Align::Min);
+                let cols = ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.allocate_ui_with_layout(egui::vec2(left_w, 0.0), column, |ui| streams_column(ui, left_w));
+                    ui.add_space(CIRC_DETAIL_GUTTER);
+                    ui.allocate_ui_with_layout(egui::vec2(right_w, 0.0), column, |ui| sites_column(ui, right_w, body_h));
                 });
-            });
-            let r = cols.response.rect;
-            ui.painter().vline(
-                r.left() + left_w + (gutter * 0.5).floor(),
-                r.y_range(),
-                Stroke::new(1.0_f32, palette.border_subtle),
-            );
+                let r = cols.response.rect;
+                ui.painter().vline(
+                    r.left() + left_w + (CIRC_DETAIL_GUTTER * 0.5).floor(),
+                    r.y_range(),
+                    Stroke::new(1.0_f32, palette.border_subtle),
+                );
+            } else {
+                let view_id = Id::new("circ_detail_view");
+                let shown: usize = ui.data(|d| d.get_temp(view_id)).unwrap_or(0);
+                let mut view = shown;
+                detail_column_heading_row(
+                    ui,
+                    palette,
+                    |ui| {
+                        if shown == 1 {
+                            sites_help(ui);
+                        }
+                    },
+                    |ui| {
+                        let labels = [streams_title.as_str(), sites_title.as_str()];
+                        crate::widgets::fluent_segmented(ui, palette, Id::new("circ_detail_view_pills"), &mut view, &labels);
+                    },
+                );
+                ui.data_mut(|d| d.insert_temp(view_id, view));
+                // Both views are equally high, so the page below stays where it is.
+                let row_gap = ui.spacing().item_spacing.y;
+                let status_h = if selected_circ.is_some() { 28.0 + 6.0 + 2.0 * row_gap } else { 0.0 };
+                let slide = crate::list_anim::SwitchSlide::begin(ui, view_id, view as i32);
+                ui.allocate_ui_with_layout(egui::vec2(avail, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_min_height(status_h + 22.0 + row_gap + body_h);
+                    if view == 0 {
+                        streams_column(ui, avail);
+                    } else {
+                        sites_column(ui, avail, body_h + status_h);
+                    }
+                });
+                slide.end(ui);
+            }
             crate::widgets::fluent_subcard_divider(ui, palette);
             let grip = resize_grip(ui, palette).on_hover_text(crate::i18n::tr("monitor.circuits.detail_resize_tip"));
             if grip.dragged() {
@@ -8580,18 +8834,11 @@ pub fn render_circuits(ui: &mut Ui, palette: &FluentPalette, p: CircuitsViewPara
             let all_avail = ui.available_width().max(240.0);
             ui.set_min_width(all_avail);
             ui.set_max_width(all_avail);
-            let all_scale = (all_avail / 540.0).clamp(0.7, 1.0);
-            let gap = ui.spacing().item_spacing.x;
-            let a0 = (150.0 * all_scale).floor();
-            let a2 = (68.0 * all_scale).floor();
-            let a3 = (72.0 * all_scale).floor();
-            let a4 = (72.0 * all_scale).floor();
-            let a1 = (all_avail - (a0 + a2 + a3 + a4) - 4.0 * gap - 18.0).max(80.0);
+            let [a0, a1, a2, a3, a4] = all_stream_columns(all_avail, ui.spacing().item_spacing.x);
             // Height set by dragging the handle under the list (double-click: default).
             let streams_h_id = Id::new("all_streams_list_height");
             let mut streams_h: f32 = ui.data(|d| d.get_temp(streams_h_id)).unwrap_or(110.0);
-            TableBuilder::new(ui)
-                .id_salt("all_active_streams_tbl")
+            crate::widgets::table_for_width(ui, "all_active_streams_tbl", all_avail)
                 .striped(true)
                 .resizable(true)
                 .auto_shrink([false, false])
@@ -8601,8 +8848,8 @@ pub fn render_circuits(ui: &mut Ui, palette: &FluentPalette, p: CircuitsViewPara
                 .column(Column::initial(a0).at_least(72.0).clip(true))
                 .column(Column::initial(a1).at_least(80.0).clip(true))
                 .column(Column::initial(a2).at_least(48.0).clip(true))
-                .column(Column::initial(a3).at_least(56.0).clip(true))
-                .column(Column::initial(a4).at_least(56.0).clip(true).resizable(false))
+                .column(Column::initial(a3).at_least(64.0).clip(true))
+                .column(Column::initial(a4).at_least(64.0).clip(true).resizable(false))
                 .header(22.0, |mut h| {
                     h.col(|ui| {
                         ui.strong(crate::i18n::tr("monitor.circuits.source"));
@@ -8732,40 +8979,32 @@ pub fn render_circuits(ui: &mut Ui, palette: &FluentPalette, p: CircuitsViewPara
         .unwrap_or(default_circ_h)
         .clamp(140.0, max_circ_h);
     fluent_card(ui, palette, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        crate::reflow::wrapped(ui, |ui| {
             ui.label(RichText::new(p.t.card_active_circuits).size(15.5).strong());
-            ui.separator();
-            ui.label(
-                RichText::new(crate::trf!(
+            crate::widgets::row_texts(ui, crate::widgets::RowSep::Line, vec![RichText::new(crate::trf!(
                     "monitor.circuits.circuits",
                     a0 = filtered_circs.len(),
                     a1 = p.circuits.len()
                 ))
-                .strong(),
-            );
-            ui.separator();
-            ui.label(
-                RichText::new(crate::trf!(
+                .strong().into()]);
+            crate::widgets::row_texts(ui, crate::widgets::RowSep::Line, vec![RichText::new(crate::trf!(
                     "monitor.circuits.streams",
                     a0 = p.streams.len()
                 ))
-                .strong(),
-            );
-            ui.separator();
+                .strong().into()]);
             let conflux =
                 selected_circ.is_some_and(|c| c.build_flags.iter().any(|f| f.contains("CONFLUX")));
-            ui.label(crate::trf!(
+            crate::widgets::row_texts(ui, crate::widgets::RowSep::Line, vec![crate::trf!(
                 "monitor.circuits.conflux",
                 a0 = if conflux {
                     crate::i18n::tr("monitor.circuits.use")
                 } else {
                     crate::i18n::tr("monitor.circuit_purpose_label.general")
                 }
-            ));
+            ).into()]);
             if let Some(c) = selected_circ {
                 if !c.created_at.is_empty() {
-                    ui.separator();
-                    ui.label(crate::trf!("monitor.circuits.created", a0 = c.created_at));
+                    crate::widgets::row_texts(ui, crate::widgets::RowSep::Line, vec![crate::trf!("monitor.circuits.created", a0 = c.created_at).into()]);
                 }
             }
         });
@@ -8779,7 +9018,7 @@ pub fn render_circuits(ui: &mut Ui, palette: &FluentPalette, p: CircuitsViewPara
         // left (wrapping only when the window is too narrow), the "…" menu at the right
         // end as on the other lists.
         let toolbar_w = (ui.available_width() - 40.0).max(120.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
                 egui::vec2(toolbar_w, 28.0),
                 egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
@@ -8792,10 +9031,11 @@ pub fn render_circuits(ui: &mut Ui, palette: &FluentPalette, p: CircuitsViewPara
                 }
                 let (mark, mark_resp) = ui.allocate_exact_size(egui::vec2(18.0, 28.0), egui::Sense::hover());
                 crate::widgets::paint_help_mark(ui.painter(), mark.center(), mark_resp.hovered());
-                mark_resp.on_hover_text(crate::i18n::tr("monitor.circuits.view_tip"));
-                ui.separator();
+                mark_resp.outer_tip(crate::i18n::tr("monitor.circuits.view_tip"));
             }
-            row_label_sized(ui, palette, p.t.lbl_sort, 14.5);
+            // The label and its menu stay together; the dividing line only within a row.
+            const SORT_DD_W: f32 = 110.0;
+            let gap = ui.spacing().item_spacing.x;
             let sorts = [
                 (
                     CircuitSortBy::Id,
@@ -8813,18 +9053,26 @@ pub fn render_circuits(ui: &mut Ui, palette: &FluentPalette, p: CircuitsViewPara
                 (CircuitSortBy::UlDesc, "↑UL"),
                 (CircuitSortBy::StreamsDesc, p.t.col_streams),
             ];
+            let current = sorts.iter().find(|(v, _)| v == p.sort_by).map_or("", |(_, s)| *s);
+            let sort_w = crate::widgets::row_label_width(ui, p.t.lbl_sort, 14.5)
+                + gap
+                + crate::widgets::dropdown_width(ui, current, SORT_DD_W);
+            if crate::widgets::wrap_before(ui, 6.0 + gap + sort_w) {
+                ui.separator();
+            }
+            row_label_sized(ui, palette, p.t.lbl_sort, 14.5);
             fluent_dropdown(
                 ui,
                 palette,
                 Id::new("circ_sort_dd"),
                 p.sort_by,
                 &sorts,
-                110.0,
+                SORT_DD_W,
             );
                 },
             );
             ui.with_layout(
-                egui::Layout::right_to_left(egui::Align::Center),
+                egui::Layout::right_to_left(egui::Align::Min),
                 |ui| {
                     let opts_resp = draw_ellipsis_button(ui, palette, Id::new("circ_opts_btn"))
                         .on_hover_text(crate::i18n::tr("monitor.circuits.circuit_display_settings"));
@@ -8845,15 +9093,7 @@ pub fn render_circuits(ui: &mut Ui, palette: &FluentPalette, p: CircuitsViewPara
         });
         ui.add_space(6.0);
         let avail_w = ui.available_width().max(260.0);
-        let usable_w = (avail_w - 72.0).max(180.0);
-        let scale = (usable_w / 540.0).clamp(0.40, 1.0);
-        let w_id = 34.0 * scale;
-        let w_tags = 72.0 * scale;
-        let w_cc = 98.0 * scale;
-        let w_dl = 60.0 * scale;
-        let w_ul = 60.0 * scale;
-        let w_sc = 34.0 * scale;
-        let w_st = (usable_w - w_id - w_tags - w_cc - w_dl - w_ul - w_sc).max(70.0);
+        let [w_id, w_tags, w_cc, w_st, w_dl, w_ul, w_sc] = circuit_list_columns(avail_w);
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -9165,9 +9405,9 @@ pub fn render_circuits(ui: &mut Ui, palette: &FluentPalette, p: CircuitsViewPara
                             let over_purpose =
                                 hover_in.zip(purpose_rect.get()).is_some_and(|(pos, r)| r.contains(pos));
                             if over_purpose {
-                                header_resp = header_resp.on_hover_text(circuit_purpose_tip(&lbl_raw));
+                                header_resp = header_resp.outer_tip(circuit_purpose_tip(&lbl_raw));
                             } else if !tag_hovered.get() {
-                                header_resp = header_resp.on_hover_text(if hover_right {
+                                header_resp = header_resp.outer_tip(if hover_right {
                                     if is_exp {
                                         crate::i18n::tr("monitor.circuits.click_right_half_collapse_hops")
                                     } else {
@@ -9419,7 +9659,7 @@ pub fn render_circuits(ui: &mut Ui, palette: &FluentPalette, p: CircuitsViewPara
                                                 .on_hover_cursor(egui::CursorIcon::ContextMenu);
                                             if !badge_hovered {
                                                 // The Relays page (and its jump) exists only in advanced mode.
-                                                hop_resp = hop_resp.on_hover_text(if crate::widgets::node_advanced(ui.ctx()) {
+                                                hop_resp = hop_resp.outer_tip(if crate::widgets::node_advanced(ui.ctx()) {
                                                     crate::i18n::tr("monitor.circuits.click_load_onionoo_info_above_double")
                                                 } else {
                                                     crate::i18n::tr("monitor.circuits.click_load_onionoo_info_basic")
@@ -9742,7 +9982,7 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
     // Mode switcher bar: 精選節點 vs 全部節點 + inline scan menu + (?) help bubble
     fluent_card(ui, palette, |ui| {
         let is_group = p.scanner.relay_list_group_mode;
-        ui.horizontal_wrapped(|ui| {
+        crate::reflow::wrapped(ui, |ui| {
             ui.spacing_mut().interact_size.y = 28.0;
             let mut sel = usize::from(!is_group);
             let labels = [
@@ -9760,12 +10000,14 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
                 *p.on_save_settings = true;
             }
             ui.add_space(8.0);
-            render_scan_menu_controls(ui, palette, &mut p.measure);
-            let scan_tip = crate::i18n::tr("monitor.relays.scanning_connects_directly_relays_orports_measure");
-            let (mark, mark_resp) = ui.allocate_exact_size(egui::vec2(18.0, 28.0), egui::Sense::click());
-            crate::widgets::paint_help_mark(ui.painter(), mark.center(), mark_resp.hovered());
-            crate::widgets::pinned_hint(ui.ctx(), Id::new("relay_scan_help"), mark, scan_tip);
-            mark_resp.on_hover_text(scan_tip);
+            crate::widgets::row_group(ui, Id::new("relay_scan_grp"), |ui| {
+                render_scan_menu_controls(ui, palette, &mut p.measure);
+                let scan_tip = crate::i18n::tr("monitor.relays.scanning_connects_directly_relays_orports_measure");
+                let (mark, mark_resp) = ui.allocate_exact_size(egui::vec2(18.0, 28.0), egui::Sense::click());
+                crate::widgets::paint_help_mark(ui.painter(), mark.center(), mark_resp.hovered());
+                crate::widgets::pinned_hint(ui.ctx(), Id::new("relay_scan_help"), mark, scan_tip);
+                mark_resp.outer_tip(scan_tip);
+            });
         });
         // The explanation always starts on its own line under the switch.
         ui.add_space(4.0);
@@ -9824,7 +10066,7 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
                 p.lists.recommend.entry.len(),
             )
         };
-        ui.horizontal_wrapped(|ui| {
+        crate::reflow::wrapped(ui, |ui| {
             ui.label(
                 RichText::new(crate::i18n::tr("monitor.relays.active_node_lists"))
                     .strong()
@@ -9896,7 +10138,7 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
                 .color(palette.text_secondary),
             );
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
+            crate::reflow::wrapped(ui, |ui| {
                 // Two separate actions: recompute the picks (lists untouched), and
                 // write the current picks into the node lists.
                 if fluent_button(
@@ -10084,23 +10326,29 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
                 .count();
             let bridged = role_idx == 0 && p.use_bridges;
             fluent_card(ui, palette, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(crate::trf!(
-                            "monitor.relays.relays",
-                            title = title,
-                            a0 = fps.len()
-                        ))
-                        .strong()
-                        .size(14.5)
-                        .color(palette.text_primary),
-                    );
-                    ui.label(
-                        RichText::new(subtitle)
-                            .size(12.0)
-                            .color(palette.text_secondary),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                crate::widgets::text_and_controls(
+                    ui,
+                    Id::new(("reco_role_row", role_idx)),
+                    |ui| {
+                        crate::reflow::wrapped(ui, |ui| {
+                            ui.label(
+                                RichText::new(crate::trf!(
+                                    "monitor.relays.relays",
+                                    title = title,
+                                    a0 = fps.len()
+                                ))
+                                .strong()
+                                .size(14.5)
+                                .color(palette.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(subtitle)
+                                    .size(12.0)
+                                    .color(palette.text_secondary),
+                            );
+                        });
+                    },
+                    |ui| {
                         let (txt, col) = if bridged {
                             (
                                 crate::i18n::tr("monitor.relays.bridges_use_not_filled_into_entry")
@@ -10117,9 +10365,9 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
                                 palette.text_secondary,
                             )
                         };
-                        ui.label(RichText::new(txt).size(12.0).color(col));
-                    });
-                });
+                        ui.add(egui::Label::new(RichText::new(txt).size(12.0).color(col)).extend());
+                    },
+                );
                 ui.add_space(4.0);
                 fluent_card_divider(ui, palette);
                 ui.add_space(4.0);
@@ -10458,7 +10706,7 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
                 countries_set.insert(r.country_code.to_ascii_uppercase());
             }
         }
-        ui.horizontal_wrapped(|ui| {
+        crate::reflow::wrapped(ui, |ui| {
             ui.spacing_mut().interact_size.y = 28.0;
             let green_dot = Color32::from_rgb(34, 197, 94);
             let blue_dot = Color32::from_rgb(59, 130, 246);
@@ -10773,21 +11021,23 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
                 flag_row(p.flag_conflux, "🔀", crate::views::icons::COL_CONFLUX, p.t.flag_conflux, p.t.tip_conflux);
             });
 
-            centered_row_widget(ui, 28.0, |ui| {
-                row_label_sized(ui, palette, p.t.lbl_min_weight, 14.5);
+            crate::widgets::row_group(ui, Id::new("relay_min_bw_grp"), |ui| {
+                centered_row_widget(ui, 28.0, |ui| {
+                    row_label_sized(ui, palette, p.t.lbl_min_weight, 14.5);
+                });
+                ui.allocate_ui_with_layout(
+                    egui::vec2(82.0, 28.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().interact_size.y = 26.0;
+                        ui.add(
+                            egui::DragValue::new(p.min_bw_mb)
+                                .range(0..=5000)
+                                .suffix(" MB/s"),
+                        );
+                    },
+                );
             });
-            ui.allocate_ui_with_layout(
-                egui::vec2(82.0, 28.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().interact_size.y = 26.0;
-                    ui.add(
-                        egui::DragValue::new(p.min_bw_mb)
-                            .range(0..=5000)
-                            .suffix(" MB/s"),
-                    );
-                },
-            );
 
 
             let grp_by_id = Id::new("relay_group_by");
@@ -10795,31 +11045,30 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
                 d.get_temp::<RelayGroupBy>(grp_by_id)
                     .unwrap_or(RelayGroupBy::None)
             });
-            centered_row_widget(ui, 28.0, |ui| {
-                row_label_sized(ui, palette, crate::i18n::tr("monitor.relays.group"), 14.5);
-            });
-            let grp_opts = [
-                (RelayGroupBy::None, crate::i18n::tr("monitor.relays.none")),
-                (
-                    RelayGroupBy::Country,
-                    crate::i18n::tr("monitor.relays.country"),
-                ),
-                (
-                    RelayGroupBy::IpSubnet,
-                    crate::i18n::tr("monitor.relays.ip_16"),
-                ),
-                (RelayGroupBy::Role, crate::i18n::tr("monitor.relays.role")),
-                (RelayGroupBy::As, crate::i18n::tr("monitor.relays.group_as")),
-            ];
             let before_grp = group_by_ui;
-            fluent_dropdown(
-                ui,
-                palette,
-                Id::new("relay_group_by_dd"),
-                &mut group_by_ui,
-                &grp_opts,
-                118.0,
-            );
+            crate::widgets::row_group(ui, Id::new("relay_group_by_grp"), |ui| {
+                centered_row_widget(ui, 28.0, |ui| {
+                    row_label_sized(ui, palette, crate::i18n::tr("monitor.relays.group"), 14.5);
+                });
+                let grp_opts = [
+                    (RelayGroupBy::None, crate::i18n::tr("monitor.relays.none")),
+                    (
+                        RelayGroupBy::Country,
+                        crate::i18n::tr("monitor.relays.country"),
+                    ),
+                    (
+                        RelayGroupBy::IpSubnet,
+                        crate::i18n::tr("monitor.relays.ip_16"),
+                    ),
+                    (RelayGroupBy::Role, crate::i18n::tr("monitor.relays.role")),
+                    (RelayGroupBy::As, crate::i18n::tr("monitor.relays.group_as")),
+                ];
+                fluent_dropdown(ui, palette, Id::new("relay_group_by_dd"),
+                    &mut group_by_ui,
+                    &grp_opts,
+                    118.0,
+                );
+            });
             // AS groups need the relay data: without it, ask for the download first.
             if group_by_ui == RelayGroupBy::As
                 && before_grp != RelayGroupBy::As
@@ -10955,6 +11204,15 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
             .data(|d| d.get_temp::<RelayColsVis>(cols_vis_id))
             .unwrap_or_default();
 
+        // Beside the count, or on a line of its own when there is no room.
+        let lists_note = crate::trf!(
+            "monitor.default.lists_entry_middle_exit_exclude",
+            a0 = p.lists.entry_nodes.len(),
+            a1 = p.lists.middle_nodes.len(),
+            a2 = p.lists.exit_nodes.len(),
+            a3 = p.lists.exclude_nodes.len()
+        );
+        let mut lists_note_shown = true;
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), 28.0),
             egui::Layout::left_to_right(egui::Align::Center),
@@ -11201,20 +11459,13 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
                             ui.memory_mut(|m| m.close_popup());
                         }
                     });
-                    ui.label(
-                        RichText::new(crate::trf!(
-                            "monitor.default.lists_entry_middle_exit_exclude",
-                            a0 = p.lists.entry_nodes.len(),
-                            a1 = p.lists.middle_nodes.len(),
-                            a2 = p.lists.exit_nodes.len(),
-                            a3 = p.lists.exclude_nodes.len()
-                        ))
-                        .size(12.0)
-                        .color(palette.text_secondary),
-                    );
+                    lists_note_shown = crate::widgets::note_if_it_fits(ui, palette, &lists_note);
                 });
             },
         );
+        if !lists_note_shown {
+            ui.label(RichText::new(lists_note).size(12.0).color(palette.text_secondary));
+        }
         ui.add_space(4.0);
 
         let sort_state_id = Id::new("relay_sort_state");
@@ -11861,7 +12112,7 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
                                     ui.add(egui::Label::new(country_name(&r.country_code)).truncate());
                                 })
                                 .response
-                                .on_hover_text(crate::i18n::tr("monitor.default.double_click_open_country_filter_country"));
+                                .outer_tip(crate::i18n::tr("monitor.default.double_click_open_country_filter_country"));
                                 if !any_popup_open
                                     && tbl_ctx.input(|i| {
                                         i.pointer.button_double_clicked(egui::PointerButton::Primary)
@@ -12264,7 +12515,7 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
                         let full_w = p.layout_no_wrap(parts[0].to_string(), font.clone(), palette.text_primary).size().x;
                         p.galley(egui::pos2(x, cy - name_g.size().y * 0.5), name_g, palette.text_primary);
                         if full_w > name_w - 12.0 + 0.5 {
-                            hdr_resp.on_hover_text(parts[0]);
+                            hdr_resp.outer_tip(parts[0]);
                         }
                     } else {
                         let g_galley = p.layout_no_wrap(
@@ -12853,7 +13104,6 @@ pub fn render_onionoo_manager(
         "strategy.data.k_family",
         "strategy.data.k_full",
         "strategy.data.k_incr",
-        "strategy.data.k_observed",
         "strategy.data.k_base",
     ]
     .iter()
@@ -13050,7 +13300,7 @@ pub fn render_onionoo_manager(
     // hand, or because the picks or an advanced feature needed it); before that the
     // switch shows off and cannot be changed.
     let can_auto = v.enable && v.last_update_unix > 0;
-    ui.horizontal_wrapped(|ui| {
+    crate::reflow::wrapped(ui, |ui| {
         let mut auto = v.auto_update && can_auto;
         let mut hours = v.update_hours;
         let mut days = v.full_refresh_days;
@@ -13061,26 +13311,36 @@ pub fn render_onionoo_manager(
             if resp.changed() {
                 a.auto = Some((auto, hours));
             }
-            ui.add_space(28.0);
-            ui.add_enabled_ui(auto, |ui| {
-                let opts = [
-                    (6u32, crate::i18n::tr("strategy.data.every_6h")),
-                    (12u32, crate::i18n::tr("strategy.data.every_12h")),
-                    (24u32, crate::i18n::tr("strategy.data.every_24h")),
-                ];
-                if crate::widgets::fluent_dropdown(ui, palette, Id::new("onionoo_hours_dd"), &mut hours, &opts, 170.0) {
-                    a.auto = Some((auto, hours));
-                }
-                let dopts = [
-                    (3u32, crate::i18n::tr("strategy.data.full_every_3d")),
-                    (7u32, crate::i18n::tr("strategy.data.full_every_7d")),
-                    (14u32, crate::i18n::tr("strategy.data.full_every_14d")),
-                    (30u32, crate::i18n::tr("strategy.data.full_every_30d")),
-                ];
-                if crate::widgets::fluent_dropdown(ui, palette, Id::new("onionoo_full_days_dd"), &mut days, &dopts, 170.0) {
-                    a.full_days = Some(days);
-                }
-            });
+        });
+        ui.add_space(28.0);
+        const DD_W: f32 = 170.0;
+        let wrap_before_dd = |ui: &mut Ui, opts: &[(u32, &str)], current: u32| {
+            let text = opts.iter().find(|(v, _)| *v == current).map_or("", |(_, s)| *s);
+            let w = crate::widgets::dropdown_width(ui, text, DD_W);
+            crate::widgets::wrap_before(ui, w);
+        };
+        let opts = [
+            (6u32, crate::i18n::tr("strategy.data.every_6h")),
+            (12u32, crate::i18n::tr("strategy.data.every_12h")),
+            (24u32, crate::i18n::tr("strategy.data.every_24h")),
+        ];
+        wrap_before_dd(ui, &opts, hours);
+        ui.add_enabled_ui(can_auto && auto, |ui| {
+            if crate::widgets::fluent_dropdown(ui, palette, Id::new("onionoo_hours_dd"), &mut hours, &opts, DD_W) {
+                a.auto = Some((auto, hours));
+            }
+        });
+        let dopts = [
+            (3u32, crate::i18n::tr("strategy.data.full_every_3d")),
+            (7u32, crate::i18n::tr("strategy.data.full_every_7d")),
+            (14u32, crate::i18n::tr("strategy.data.full_every_14d")),
+            (30u32, crate::i18n::tr("strategy.data.full_every_30d")),
+        ];
+        wrap_before_dd(ui, &dopts, days);
+        ui.add_enabled_ui(can_auto && auto, |ui| {
+            if crate::widgets::fluent_dropdown(ui, palette, Id::new("onionoo_full_days_dd"), &mut days, &dopts, DD_W) {
+                a.full_days = Some(days);
+            }
         });
     });
     if can_auto && v.auto_update {
@@ -13119,14 +13379,6 @@ pub fn render_onionoo_manager(
         let frac = pr.page.saturating_sub(1) as f32 / pr.pages.max(1) as f32;
         ui.add(egui::ProgressBar::new(frac.clamp(0.0, 1.0)).desired_height(4.0).animate(true));
     }
-    let observed_days = v.uptime_observed_hours as f64 / 24.0;
-    let enough = v.uptime_observed_hours >= v.uptime_min_hours;
-    kv(
-        ui,
-        crate::i18n::tr("strategy.data.k_observed"),
-        crate::trf!("strategy.data.v_observed", days = format!("{observed_days:.1}")),
-        if enough { palette.text_primary } else { palette.text_secondary },
-    );
     let base = if v.uptime_unix > 0 && v.uptime_bytes == 0 && v.uptime_wire_bytes == 0 {
         // Downloaded by a version that did not record the sizes.
         crate::trf!("strategy.data.v_base_nosize", when = fmt(v.uptime_unix))
@@ -13141,7 +13393,10 @@ pub fn render_onionoo_manager(
     };
     kv(ui, crate::i18n::tr("strategy.data.k_base"), base, palette.text_primary);
     ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
+    let plan = uptime_plan(v.uptime_observed_hours, v.uptime_min_hours, v.enable && v.uptime_auto, v.uptime_unix);
+    uptime_progress(ui, palette, v.uptime_observed_hours, v.uptime_min_hours, plan);
+    ui.add_space(4.0);
+    crate::reflow::wrapped(ui, |ui| {
         // Settable once the starting data has been downloaded (by hand or for a feature).
         let can_auto = v.enable && v.uptime_unix > 0;
         let mut on = v.uptime_auto && can_auto;
@@ -13154,13 +13409,133 @@ pub fn render_onionoo_manager(
             }
         });
     });
-    if v.enable && v.uptime_auto && v.uptime_unix > 0 {
-        let next = if enough {
-            crate::i18n::tr("strategy.data.uptime_next_enough").to_string()
-        } else {
-            crate::trf!("strategy.data.uptime_next_at", t = fmt_short(v.uptime_unix + 30 * 86_400))
-        };
-        ui.label(RichText::new(next).size(12.0).color(palette.text_secondary));
+}
+
+/// What happens to the uptime starting data, shown by the colour and icon of its bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UptimePlan {
+    /// Enough days observed: never downloaded again.
+    Enough,
+    /// Too few days observed: downloaded again at this time.
+    UpdatesAt(u64),
+    /// Too few days observed, but the automatic update is off.
+    AutoOff,
+    /// Too few days observed and nothing downloaded yet, so no update is planned.
+    NoBase,
+}
+
+fn uptime_plan(observed_hours: usize, min_hours: usize, auto: bool, base_unix: u64) -> UptimePlan {
+    if observed_hours >= min_hours {
+        UptimePlan::Enough
+    } else if base_unix == 0 {
+        UptimePlan::NoBase
+    } else if auto {
+        UptimePlan::UpdatesAt(base_unix + 30 * 86_400)
+    } else {
+        UptimePlan::AutoOff
+    }
+}
+
+/// Days with one decimal, rounded down: "7.0" only once seven days are complete.
+fn observed_days_text(hours: usize) -> String {
+    let tenths = hours * 10 / 24;
+    format!("{}.{}", tenths / 10, tenths % 10)
+}
+
+/// Observed days as a bar, and below it whether they suffice and when the starting data
+/// is updated.
+fn uptime_progress(ui: &mut Ui, palette: &FluentPalette, observed_hours: usize, min_hours: usize, plan: UptimePlan) {
+    let min = min_hours / 24;
+    let grey = palette.text_secondary;
+    let (col, icon, left, right) = match plan {
+        UptimePlan::Enough => (
+            palette.status_ok,
+            ToolIcon::Check,
+            crate::i18n::tr("strategy.data.uptime_enough").to_string(),
+            Some((None, crate::i18n::tr("strategy.data.uptime_not_needed").to_string())),
+        ),
+        UptimePlan::UpdatesAt(t) => {
+            let t = tcp_core::clock::format_local_unix(t as i64, "%m-%d %H:%M").unwrap_or_default();
+            (
+                palette.status_warn,
+                ToolIcon::Refresh,
+                crate::trf!("strategy.data.uptime_short_updates", min = min),
+                Some((Some(ToolIcon::Calendar), crate::trf!("strategy.data.uptime_next_at", t = t))),
+            )
+        }
+        UptimePlan::AutoOff => (
+            grey,
+            ToolIcon::Pause,
+            crate::trf!("strategy.data.uptime_short_stays", min = min),
+            Some((None, crate::i18n::tr("strategy.data.uptime_auto_off").to_string())),
+        ),
+        UptimePlan::NoBase => (grey, ToolIcon::Pause, crate::trf!("strategy.data.uptime_short", min = min), None),
+    };
+    const ICON_W: f32 = 20.0;
+    let w = ui.available_width();
+    let text = |s: String, size: f32, c: Color32| ui.painter().layout(s, egui::FontId::proportional(size), c, w - ICON_W);
+    let name = text(crate::i18n::tr("strategy.data.k_observed").to_string(), 12.5, grey);
+    let days = crate::trf!("strategy.data.v_observed", days = observed_days_text(observed_hours), min = min);
+    let days = text(days, 12.5, palette.text_primary);
+    let left = text(left, 12.5, col);
+    let right = right.map(|(icon, s)| (icon, text(s, 12.5, grey)));
+    let right_w = right.as_ref().map_or(0.0, |(icon, g)| g.size().x + if icon.is_some() { ICON_W } else { 0.0 });
+    // Without room beside each other the planned time goes below.
+    let below = right.is_some() && ICON_W + left.size().x + 16.0 + right_w > w;
+    let bar_y = name.size().y + 6.0;
+    let foot_y = bar_y + 4.0 + 7.0;
+    let mut h = foot_y + left.size().y;
+    let right_y = if below { h + 4.0 } else { foot_y };
+    if let Some((_, g)) = &right {
+        h = h.max(right_y + g.size().y);
+    }
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+    let p = ui.painter();
+    let at = |x: f32, y: f32| egui::pos2(rect.left() + x, rect.top() + y);
+    p.galley(at(0.0, 0.0), name, grey);
+    p.galley(at(w - days.size().x, 0.0), days, palette.text_primary);
+    let bar = egui::Rect::from_min_size(at(0.0, bar_y), egui::vec2(w, 4.0));
+    p.rect_filled(bar, 2.0, palette.bg_control_hover);
+    let frac = (observed_hours as f32 / min_hours.max(1) as f32).clamp(0.0, 1.0);
+    if frac > 0.0 {
+        p.rect_filled(bar.with_max_x(bar.left() + (w * frac).max(4.0)), 2.0, col);
+    }
+    super::icons::paint_tool_icon(p, icon, at(7.0, foot_y + left.size().y * 0.5), col);
+    p.galley(at(ICON_W, foot_y), left, col);
+    if let Some((icon, g)) = right {
+        let mut x = if below { 0.0 } else { w - right_w };
+        if let Some(icon) = icon {
+            super::icons::paint_tool_icon(p, icon, at(x + 7.0, right_y + g.size().y * 0.5), grey);
+            x += ICON_W;
+        } else if below {
+            x += ICON_W;
+        }
+        p.galley(at(x, right_y), g, grey);
+    }
+}
+
+#[cfg(test)]
+mod uptime_plan_tests {
+    use super::*;
+
+    #[test]
+    fn the_bar_tells_whether_the_starting_data_is_updated() {
+        let base = 1_000_000;
+        assert_eq!(uptime_plan(50, 168, true, base), UptimePlan::UpdatesAt(base + 30 * 86_400));
+        assert_eq!(uptime_plan(50, 168, false, base), UptimePlan::AutoOff);
+        assert_eq!(uptime_plan(50, 168, true, 0), UptimePlan::NoBase);
+        assert_eq!(uptime_plan(167, 168, true, base), UptimePlan::UpdatesAt(base + 30 * 86_400));
+        for (auto, base) in [(true, base), (false, base), (true, 0)] {
+            assert_eq!(uptime_plan(168, 168, auto, base), UptimePlan::Enough);
+        }
+    }
+
+    #[test]
+    fn seven_days_are_shown_only_when_complete() {
+        assert_eq!(observed_days_text(0), "0.0");
+        assert_eq!(observed_days_text(167), "6.9");
+        assert_eq!(observed_days_text(168), "7.0");
+        assert_eq!(observed_days_text(298), "12.4");
     }
 }
 
@@ -13727,5 +14102,96 @@ mod program_label_tests {
         assert_eq!(classify_program("", false), "");
         assert_eq!(classify_program(r"C:\dir\", false), "");
         assert_eq!(classify_program("plain", false), "plain");
+    }
+}
+
+#[cfg(test)]
+mod circ_detail_layout_tests {
+    use super::{circ_detail_columns, sel_stream_columns, SEL_STREAM_REST_W};
+
+    fn table_w(w: f32) -> f32 {
+        sel_stream_columns(w).iter().sum::<f32>() + SEL_STREAM_REST_W
+    }
+
+    #[test]
+    fn two_columns_are_used_only_when_the_streams_table_fits() {
+        let mut both = 0;
+        for w in 420..1700 {
+            if let Some((left, right)) = circ_detail_columns(w as f32) {
+                both += 1;
+                assert!(table_w(left) <= left, "card {w}: table {} in {left}", table_w(left));
+                assert!(left + right < w as f32);
+            }
+        }
+        assert!(both > 0);
+        assert!(circ_detail_columns(560.0).is_none());
+        assert!(circ_detail_columns(840.0).is_some());
+    }
+
+    #[test]
+    fn the_streams_table_fits_the_smallest_window_on_its_own() {
+        let page = crate::shell_layout::page_width(crate::shell_layout::MIN_WINDOW[0]);
+        let card = page - 28.0;
+        assert!(table_w(card) <= card, "{} in {card}", table_w(card));
+    }
+}
+
+#[cfg(test)]
+mod status_tile_tests {
+    use super::{status_tile_width, STATUS_TILE_LABELS};
+
+    #[test]
+    fn the_labels_keep_a_margin_and_four_tiles_fit_the_smallest_window() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |_| {});
+        let width = |s: &str| {
+            ctx.fonts(|f| f.layout_no_wrap(s.to_owned(), egui::FontId::proportional(12.0), egui::Color32::WHITE).size().x)
+        };
+        let texts = |k: &str| crate::i18n_ui::UI_TEXTS.iter().find(|t| t.0 == k).unwrap();
+        let widest = STATUS_TILE_LABELS.iter().map(|k| width(texts(k).2)).fold(0.0, f32::max);
+        let tile = status_tile_width(widest);
+        assert!(tile >= widest + 12.0, "{tile}: {widest}");
+        let smallest = crate::shell_layout::page_width(crate::shell_layout::MIN_WINDOW[0]) - 28.0;
+        assert!(4.0 * tile <= smallest, "{tile}: {smallest}");
+        // Short labels (Chinese) keep the usual size; long ones of a translation file
+        // cannot push the tiles out of the card.
+        assert_eq!(status_tile_width(48.0), 66.0);
+        assert!(4.0 * status_tile_width(1000.0) <= smallest);
+    }
+}
+
+#[cfg(test)]
+mod all_streams_layout_tests {
+    use super::{all_stream_columns, ALL_STREAMS_REST_W};
+
+    #[test]
+    fn the_columns_hold_their_numbers_and_fit_the_card() {
+        let smallest = crate::shell_layout::page_width(crate::shell_layout::MIN_WINDOW[0]) - 28.0;
+        for w in smallest as i32..1700 {
+            let cols = all_stream_columns(w as f32, 8.0);
+            let total = cols.iter().sum::<f32>() + 4.0 * 8.0 + ALL_STREAMS_REST_W;
+            assert!(total <= w as f32 + 0.5, "{w}: {total}");
+            // "888.88 MB".
+            assert!(cols[3] >= 64.0 && cols[4] >= 64.0, "{w}: {cols:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod circuit_list_layout_tests {
+    use super::{circuit_list_columns, CIRCUIT_ROW_REST_W};
+
+    #[test]
+    fn the_columns_hold_their_numbers_and_end_before_the_arrow() {
+        let smallest = crate::shell_layout::page_width(crate::shell_layout::MIN_WINDOW[0]) - 28.0;
+        for avail in smallest as i32..1700 {
+            let cols = circuit_list_columns(avail as f32);
+            let total: f32 = cols.iter().sum();
+            assert!(total <= avail as f32 - CIRCUIT_ROW_REST_W + 0.5, "{avail}: {total}");
+            let [id, _, _, purpose, dl, ul, streams] = cols;
+            // "1234", "888.88 MB" and the heading of the streams column.
+            assert!(id >= 30.0 && dl >= 62.0 && ul >= 62.0 && streams >= 28.0, "{avail}: {cols:?}");
+            assert!(purpose >= 60.0, "{avail}: {cols:?}");
+        }
     }
 }

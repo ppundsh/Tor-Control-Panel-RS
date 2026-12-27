@@ -238,8 +238,15 @@ pub fn load_into(cfg: &mut AppConfig, settings_file: &Path) -> SecretsStatus {
             Err(reason) => {
                 SecretStore::clear_in(cfg);
                 let kept = unused_name(&path, "unreadable");
-                let _ = std::fs::rename(&path, &kept);
-                SecretsStatus::Unreadable { reason, kept }
+                // In use by another program it cannot be renamed, but often copied. With
+                // neither, the file must stay as it is.
+                match std::fs::rename(&path, &kept).or_else(|_| std::fs::copy(&path, &kept).map(|_| ())) {
+                    Ok(()) => SecretsStatus::Unreadable { reason, kept },
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&kept);
+                        SecretsStatus::ReadFailed { reason: format!("{reason}; {e}") }
+                    }
+                }
             }
         },
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => SecretsStatus::ReadFailed { reason: e.to_string() },
@@ -259,26 +266,44 @@ pub fn load_into(cfg: &mut AppConfig, settings_file: &Path) -> SecretsStatus {
 
 /// Removes the address book from copies of `secrets.dat` kept earlier (`.bak`,
 /// `.unreadable`), once it has a master password. Copies that cannot be decrypted here
-/// are left as they are.
-pub fn strip_address_book_copies(settings_file: &Path) {
-    let Some(dir) = settings_file.parent() else { return };
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+/// are left as they are. Returns the names of the copies that could not be read or
+/// changed and may still hold it.
+pub fn strip_address_book_copies(settings_file: &Path) -> Vec<String> {
+    let mut left = Vec::new();
+    let Some(dir) = settings_file.parent() else { return left };
+    let Ok(rd) = std::fs::read_dir(dir) else { return left };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if !name.starts_with("secrets.dat.") || name.ends_with(".tmp") {
             continue;
         }
-        let Ok(data) = std::fs::read(e.path()) else { continue };
+        let Ok(data) = std::fs::read(e.path()) else {
+            left.push(name);
+            continue;
+        };
         let Ok(mut store) = decode(&data) else { continue };
         if store.bookmarks.is_empty() && store.icon_key.is_empty() {
             continue;
         }
         store.bookmarks.clear();
         store.icon_key.zeroize();
-        if let Ok(out) = encode(&store) {
-            let _ = write_atomic(&e.path(), &out);
+        if !encode(&store).is_ok_and(|out| write_atomic(&e.path(), &out).is_ok()) {
+            left.push(name);
         }
     }
+    left
+}
+
+/// Keeps a file that could not be read as `<name>.broken`, before a new one replaces it.
+pub fn keep_broken(path: &Path) -> std::io::Result<()> {
+    std::fs::copy(path, broken_path(path)).map(|_| ())
+}
+
+/// The name [`keep_broken`] uses.
+pub fn broken_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".broken");
+    path.with_file_name(name)
 }
 
 /// Writes (or removes) `secrets.dat`; sets `cfg.secrets_in_file`.
@@ -328,7 +353,7 @@ pub fn save_from(cfg: &mut AppConfig, settings_file: &Path) -> Result<(), String
         cfg.book_lock = BookLock::Off;
     }
     if first_vault {
-        strip_address_book_copies(settings_file);
+        cfg.book_copies_left = strip_address_book_copies(settings_file);
     }
     Ok(())
 }

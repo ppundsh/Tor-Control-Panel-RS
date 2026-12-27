@@ -23,7 +23,7 @@ use tcp_core::config::{
     fallback_dir_fingerprint, is_fallback_dir_excluded, AppConfig, AutoBool, BridgePriorityMode,
     ConfluxUx, ControlAuthMode, DosDefenseType, ExitPolicyMode, FallbackDirSource,
     FilterTemplate, FilterTemplateStore, HiddenServiceEntry, ServerMode,
-    TorReleaseChannel, TransportEntry, BUILTIN_FALLBACK_DIRS,
+    TorReleaseChannel,
 };
 use tcp_core::metrics::HsPrometheusMetrics;
 use tcp_core::models::{CircuitInfo, RouterFlags, RouterInfo};
@@ -71,6 +71,15 @@ pub struct MoatView {
     pub map_filter: String,
 }
 
+/// The built-in fallback directories and their update.
+#[derive(Default)]
+pub struct FallbackView {
+    pub cache: tcp_core::fallback_dirs::FallbackCache,
+    pub busy: bool,
+    pub status: String,
+    pub status_ok: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MoatJobKind {
     Builtin,
@@ -85,6 +94,8 @@ pub enum SettingsAction {
     ApplyBackup(std::sync::Arc<tcp_core::backup::Backup>, Vec<tcp_core::backup::Item>, tcp_core::backup::Mode),
     /// Fetch the current built-in bridges from Moat.
     MoatUpdateBuiltin,
+    /// Fetch the official list of fallback directories.
+    FallbackUpdate,
     /// Save the bridges the connection assist uses this run as the settings.
     KeepAssistBridges,
     /// Ask Moat for the recommended bridges of `network.moat_country`.
@@ -181,7 +192,7 @@ pub(crate) fn render_app_update_card(ui: &mut Ui, palette: &FluentPalette, cfg: 
         }
         ui.add_space(4.0);
         let busy = matches!(st, UpdateState::Checking | UpdateState::Downloading(_));
-        ui.horizontal_wrapped(|ui| {
+        crate::reflow::wrapped(ui, |ui| {
             match &st {
                 UpdateState::Ready(_) => {
                     if fluent_flat_text_button(ui, palette, Id::new("app_upd_restart"), Some("↻"), crate::i18n::tr("update.restart")).clicked() {
@@ -408,6 +419,34 @@ fn edit_summary_row(
     });
 }
 
+/// The most columns, up to `cols`, that items of these widths fit in when laid out row
+/// by row with `gap` between the columns.
+fn fitting_cols(widths: &[f32], cols: usize, gap: f32, max_w: f32) -> usize {
+    (2..=cols.max(1))
+        .rev()
+        .find(|&n| {
+            let used: f32 = (0..n).map(|c| widths.iter().skip(c).step_by(n).copied().fold(0.0, f32::max)).sum();
+            used + gap * (n - 1) as f32 <= max_w
+        })
+        .unwrap_or(1)
+}
+
+#[cfg(test)]
+mod summary_grid_tests {
+    use super::fitting_cols;
+
+    #[test]
+    fn columns_are_dropped_until_the_items_fit() {
+        let w = [100.0, 150.0, 90.0];
+        assert_eq!(fitting_cols(&w, 3, 20.0, 380.0), 3);
+        assert_eq!(fitting_cols(&w, 3, 20.0, 379.0), 2);
+        assert_eq!(fitting_cols(&w, 2, 20.0, 269.0), 1);
+        assert_eq!(fitting_cols(&w, 2, 20.0, 0.0), 1);
+        assert_eq!(fitting_cols(&[], 2, 20.0, 200.0), 2);
+        assert_eq!(fitting_cols(&w, 0, 20.0, 900.0), 1);
+    }
+}
+
 /// Renders aligned muted summary pairs (`label value`) in a multi-column `egui::Grid`.
 fn muted_kv_grid(
     ui: &mut Ui,
@@ -424,6 +463,14 @@ fn muted_kv_grid(
     } else {
         1
     });
+    let widths: Vec<f32> = items
+        .iter()
+        .map(|(lbl, val, _)| {
+            ui.painter().layout_no_wrap(format!("{lbl} {val}"), egui::FontId::proportional(12.0), palette.text_secondary).size().x
+        })
+        .collect();
+    let cols = fitting_cols(&widths, cols, 20.0, max_w);
+    let wrap = if cols == 1 { egui::TextWrapMode::Wrap } else { egui::TextWrapMode::Extend };
     egui::Grid::new(id_salt)
         .num_columns(cols)
         .spacing([20.0, 4.0])
@@ -436,7 +483,7 @@ fn muted_kv_grid(
                 };
                 ui.add(
                     egui::Label::new(RichText::new(format!("{lbl} {val}")).size(12.0).color(col))
-                        .wrap_mode(egui::TextWrapMode::Extend),
+                        .wrap_mode(wrap),
                 );
                 if (i + 1).is_multiple_of(cols) {
                     ui.end_row();
@@ -482,6 +529,10 @@ impl BridgeCols {
     fn parse(line: &str) -> Option<Self> {
         let mut toks = line.split_whitespace().peekable();
         let first = *toks.peek()?;
+        // Exit policy rules look alike ("accept *:80").
+        if ["accept", "reject", "accept6", "reject6"].iter().any(|w| first.eq_ignore_ascii_case(w)) {
+            return None;
+        }
         let transport = if !first.contains(':') && first.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             toks.next();
             first.to_string()
@@ -503,108 +554,362 @@ impl BridgeCols {
     }
 }
 
-/// Dynamically shortens long bridge parameter values (e.g. `cert=...`, `url=...`) in the
-/// middle just enough for the entire line to fit `max_chars` right up to the action icon.
-fn abbreviate_bridge_params_to_fit(
-    ui: &Ui,
-    params: &str,
-    max_px: f32,
-    text_col: Color32,
-) -> String {
-    let trimmed = params.trim();
-    if trimmed.is_empty() {
-        return String::new();
+/// One fallback directory line split for display.
+#[derive(Debug, PartialEq, Eq)]
+struct FallbackCols {
+    line: String,
+    /// `address:orport`
+    addr: String,
+    fp: String,
+    /// Empty when the line has none.
+    ipv6: String,
+}
+
+impl FallbackCols {
+    /// `address orport=N id=FINGERPRINT [ipv6=[address]:port]`; None when the line is not one.
+    fn parse(line: &str) -> Option<Self> {
+        let mut toks = line.split_whitespace();
+        let ip: std::net::Ipv4Addr = toks.next()?.parse().ok()?;
+        let (mut port, mut ipv6) = (None, String::new());
+        for t in toks {
+            match t.split_once('=') {
+                Some((k, v)) if k.eq_ignore_ascii_case("orport") => port = Some(v.parse::<u16>().ok()?),
+                Some((k, v)) if k.eq_ignore_ascii_case("ipv6") => ipv6 = v.to_string(),
+                _ => {}
+            }
+        }
+        let fp = fallback_dir_fingerprint(line)?.to_string();
+        Some(Self { line: line.trim().to_string(), addr: format!("{ip}:{}", port?), fp, ipv6 })
     }
-    let font = egui::FontId::monospace(11.5);
-    let fits = |s: &str| -> bool {
-        ui.painter()
-            .layout_no_wrap(s.to_string(), font.clone(), text_col)
-            .size()
-            .x
-            <= max_px
-    };
-    if fits(trimmed) {
-        return trimmed.to_string();
+}
+
+#[cfg(test)]
+mod fallback_cols_tests {
+    use super::*;
+
+    #[test]
+    fn a_fallback_directory_says_why_it_cannot_be_used() {
+        let fp = |c: char| c.to_string().repeat(40);
+        let line = |c: char| format!("1.2.3.4 orport=443 id={}", fp(c));
+        let relay = |c: char, alive| RouterInfo {
+            fingerprint: fp(c),
+            nickname: String::new(),
+            ipv4: None,
+            or_port_v4: 0,
+            ipv6: None,
+            or_port_v6: 0,
+            dir_port: 0,
+            flags: tcp_core::models::RouterFlags::default(),
+            version: String::new(),
+            bandwidth_kb: 0,
+            country_code: String::new(),
+            ping_ms: None,
+            port_alive: alive,
+            transport: String::new(),
+            is_bridge: false,
+            bridge_line: None,
+        };
+        let lines: Vec<String> = ['A', 'B', 'C', 'D', 'E'].into_iter().map(line).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut cfg = AppConfig::default();
+        cfg.network.exclude_unsuitable_fallback_dirs = true;
+        cfg.lists.use_exclude_nodes = true;
+        cfg.lists.exclude_nodes = vec![format!("${}", fp('B'))];
+        let routers = [relay('A', None), relay('B', Some(true)), relay('C', Some(false)), relay('e', Some(true))];
+        use FallbackState::*;
+        assert_eq!(fallback_states(&lines, &cfg, &routers), [Usable, Excluded, Unreachable, Missing, Usable]);
+        assert_eq!(fallback_states(&lines, &cfg, &[]), [Unknown, Excluded, Unknown, Unknown, Unknown]);
+        assert_eq!(fallback_states(&["", "x"], &cfg, &routers), [Missing, Missing]);
     }
-    let toks: Vec<&str> = trimmed.split_whitespace().collect();
-    let mut parts: Vec<(Option<&str>, Vec<char>)> = toks
-        .into_iter()
-        .map(|tok| match tok.split_once('=') {
-            Some((k, v)) => (Some(k), v.chars().collect()),
-            None => (None, tok.chars().collect()),
-        })
-        .collect();
-    let render_parts = |ps: &[(Option<&str>, Vec<char>)]| -> String {
-        ps.iter()
-            .map(|(k, v)| {
-                let val: String = v.iter().collect();
-                match k {
-                    Some(key) => format!("{key}={val}"),
-                    None => val,
-                }
+
+    #[test]
+    fn the_fallback_columns_fill_the_width() {
+        // Whole fingerprints before a wider IPv6 column.
+        assert_eq!(fallback_fp_ipv6_widths(600.0, 290.0), (290.0, Some(310.0)));
+        for rem in 0..900 {
+            let rem = rem as f32;
+            let (fp, v6) = fallback_fp_ipv6_widths(rem, 290.0);
+            assert!((84.0..=290.0).contains(&fp) || v6.is_none(), "{rem}");
+            match v6 {
+                Some(w) => assert!(w >= 110.0 && (fp + w - rem).abs() < 0.01, "{rem}"),
+                None => assert!(rem < 194.0 && fp >= rem, "{rem}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_start_of_a_shortened_key_is_marked() {
+        let whole = format!("cert={} iat-mode=0", "Ab1/".repeat(17));
+        let s = param_heads(&whole, "cert=Ab1/Ab…b1/ iat-mode=0".into());
+        assert_eq!(s.marks.first(), Some(&(5..10)));
+        assert!(param_heads("iat-mode=0", "iat-mode=0".into()).marks.is_empty());
+        let s = param_heads(&whole, "cert=A…/ iat-mode=0".into());
+        assert!(s.text[s.marks[0].clone()].starts_with('A'));
+    }
+
+    #[test]
+    fn a_key_keeps_its_ends_in_a_narrow_column() {
+        let chars = |s: &str| s.chars().count() as f32;
+        let key = "Ab1/".repeat(17);
+        let whole = format!("cert={key} iat-mode=0");
+        assert_eq!(fit_params(&whole, 500.0, chars), whole);
+        assert_eq!(fit_params(&whole, 15.0, chars), "cert=Ab1/A…Ab1/");
+        for w in 0..120 {
+            let s = fit_params(&whole, w as f32, chars);
+            assert!(s.starts_with("cert=Ab1/A"), "{w}: {s}");
+            assert!(w < 15 || chars(&s) <= w as f32, "{w}: {s}");
+        }
+        let url = "url=https://example.com/abcdefghijklmnop ver=0.0.1";
+        assert_eq!(fit_params(url, 14.0, chars), "url=https…mnop");
+        assert_eq!(fit_params("", 9.0, chars), "");
+        for s in ["=", "網橋=網橋網橋網橋網橋網橋網橋網橋", "a b c d e f g", &"x=1".repeat(5000)] {
+            for w in [0.0, 5.0, 30.0] {
+                let short = fit_params(s, w, chars);
+                param_heads(s, short);
+            }
+        }
+    }
+
+    #[test]
+    fn the_parameters_have_room_for_the_ends_of_a_key() {
+        for avail in 300..1400 {
+            let (cols, params) = bridge_col_widths(avail as f32, 8.0);
+            assert!(params >= BRIDGE_PARAMS_MIN);
+            let all = cols.iter().sum::<f32>() + params + 6.0 * 8.0 + 4.0;
+            assert!(all >= avail as f32 - 0.01, "{avail}");
+        }
+        // The window at 861 has this much: nothing to scroll.
+        let (cols, params) = bridge_col_widths(733.0, 8.0);
+        assert_eq!((cols[4], cols.iter().sum::<f32>() + params + 52.0), (BRIDGE_DATE_W, 733.0));
+        assert_eq!(bridge_col_widths(900.0, 8.0).0[4], 114.0);
+    }
+
+    #[test]
+    fn server_types_keep_the_order_of_their_switch() {
+        for (i, m) in SERVER_MODES.into_iter().enumerate() {
+            assert_eq!(server_mode_order(m), i);
+        }
+        assert_eq!(server_mode_order(ServerMode::None), 0);
+    }
+
+    #[test]
+    fn a_list_summary_shows_as_many_entries_as_fit() {
+        // One point per character.
+        let fit = |items: &[&str], w: f32| {
+            let items: Vec<String> = items.iter().map(|s| (*s).to_string()).collect();
+            entries_that_fit(&items, w, |s| s.chars().count() as f32, |n, shown| {
+                if n == items.len() { shown.to_string() } else { format!("{shown} … ({})", items.len()) }
             })
-            .collect::<Vec<_>>()
-            .join(" ")
+        };
+        let rules = ["accept *:80", "accept *:443", "reject *:*"];
+        assert_eq!(fit(&rules, 100.0), "accept *:80, accept *:443, reject *:*");
+        assert_eq!(fit(&rules, 37.0), "accept *:80, accept *:443, reject *:*");
+        assert_eq!(fit(&rules, 36.0), "accept *:80, accept *:443 … (3)");
+        assert_eq!(fit(&rules, 30.0), "accept *:80 … (3)");
+        // Never less than one entry; it wraps.
+        assert_eq!(fit(&rules, 3.0), "accept *:80 … (3)");
+        assert_eq!(fit(&["a"], 0.0), "a");
+        assert_eq!(fit(&[], 10.0), "");
+        // Long lists stop at the width.
+        let many = vec!["*:1"; 100_000];
+        assert!(fit(&many, 300.0).chars().count() <= 300);
+    }
+
+    #[test]
+    fn exit_policy_rules_are_not_bridges() {
+        for l in ["accept *:80", "reject *:*", "accept6 *:443", "reject6 [::]/0:*", "Reject 10.0.0.0/8:*"] {
+            assert!(BridgeCols::parse(l).is_none(), "{l}");
+        }
+        assert!(BridgeCols::parse("obfs4 1.2.3.4:443 cert=a").is_some());
+    }
+
+    #[test]
+    fn every_built_in_entry_has_its_columns() {
+        for l in &tcp_core::fallback_dirs::snapshot().lines {
+            let c = FallbackCols::parse(l).unwrap_or_else(|| panic!("{l}"));
+            assert_eq!(c.fp.len(), 40, "{l}");
+            assert_eq!(c.ipv6.is_empty(), !l.contains("ipv6="), "{l}");
+        }
+        let c = FallbackCols::parse("5.42.82.205 orport=4242 id=31EC ipv6=[2a12::3]:4242").unwrap();
+        assert_eq!((c.addr.as_str(), c.ipv6.as_str()), ("5.42.82.205:4242", "[2a12::3]:4242"));
+    }
+
+    #[test]
+    fn other_lines_are_not_split() {
+        let long = "=".repeat(100_000);
+        for l in ["", " ", "id=", "1.2.3.4", "1.2.3.4 orport=1", "1.2.3.4 id=AB", "1.2.3.4 orport=70000 id=AB", "網橋 orport=1 id=AB", "obfs4 1.2.3.4:443 orport=1 id=AB", "{us}", long.as_str()] {
+            assert_eq!(FallbackCols::parse(l), None);
+        }
+    }
+}
+
+/// Highlights the start of the random values in the shortened form `abbr` of `params`.
+fn param_heads(params: &str, abbr: String) -> crate::ident::Shown {
+    let mut marks = Vec::new();
+    let mut at = 0;
+    for short in abbr.split_whitespace() {
+        let start = at + abbr[at..].find(short).unwrap_or(0);
+        at = start + short.len();
+        let Some(eq) = short.find('=') else { continue };
+        // A parameter may be left out, so they go by name.
+        if !params.split_whitespace().any(|w| w.starts_with(&short[..=eq]) && !crate::ident::runs(w).is_empty()) {
+            continue;
+        }
+        let head = short[eq + 1..].bytes().take(crate::ident::ENDS.head).take_while(u8::is_ascii).count();
+        marks.push(start + eq + 1..start + eq + 1 + head);
+    }
+    crate::ident::Shown { text: abbr, marks, cut: false }
+}
+
+/// Bridge parameters shortened in the middle of their long values (`cert=…`, `url=…`)
+/// just enough for `max_px`. Too little room for all of them: the key (or the first one)
+/// alone, whose start and end stay readable.
+fn abbreviate_bridge_params_to_fit(ui: &Ui, params: &str, max_px: f32, text_col: Color32) -> String {
+    let font = egui::FontId::monospace(11.5);
+    fit_params(params, max_px, |s| ui.painter().layout_no_wrap(s.to_string(), font.clone(), text_col).size().x)
+}
+
+fn fit_params(params: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String {
+    const MIN: usize = crate::ident::ENDS.head + crate::ident::ENDS.tail;
+    let toks: Vec<&str> = params.split_whitespace().collect();
+    // At most `keep` characters of each value.
+    let short = |toks: &[&str], keep: usize| -> String {
+        let one = |tok: &&str| {
+            let (key, value) = tok.split_at(tok.find('=').map_or(0, |i| i + 1));
+            let v: Vec<char> = value.chars().collect();
+            if v.len() <= keep + 1 {
+                return tok.to_string();
+            }
+            let tail = (keep / 3).clamp(crate::ident::ENDS.tail, 8);
+            let (head, end): (String, String) = (v[..keep - tail].iter().collect(), v[v.len() - tail..].iter().collect());
+            format!("{key}{head}…{end}")
+        };
+        toks.iter().map(one).collect::<Vec<_>>().join(" ")
     };
-    let mut current = render_parts(&parts);
-    while !fits(&current) {
-        let Some((idx, cur_len)) = parts
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, v))| v.len() > 7)
-            .map(|(i, (_, v))| (i, v.len()))
-            .max_by_key(|&(_, len)| len)
-        else {
-            break;
-        };
-        let (_, ref mut v) = parts[idx];
-        let cur_px = ui
-            .painter()
-            .layout_no_wrap(current.clone(), font.clone(), text_col)
-            .size()
-            .x;
-        let step = if cur_px > max_px + 48.0 {
-            ((cur_len - 7) / 3).max(2)
-        } else {
-            1
-        };
-        let target_len = cur_len.saturating_sub(step).max(7);
-        if target_len >= cur_len {
-            break;
+    let best = |toks: &[&str]| -> Option<String> {
+        let (mut lo, mut hi) = (MIN, toks.iter().map(|t| t.len()).max()?.clamp(MIN, 512));
+        if width(&short(toks, lo)) > max_w {
+            return None;
         }
-        let tail_len = ((target_len - 1) / 3).clamp(2, 8);
-        let head_len = target_len.saturating_sub(1 + tail_len).max(2);
-        let orig_head = &v[..head_len.min(v.len())];
-        let orig_tail = &v[v.len().saturating_sub(tail_len)..];
-        let mut next = Vec::with_capacity(head_len + 1 + tail_len);
-        next.extend_from_slice(orig_head);
-        next.push('…');
-        next.extend_from_slice(orig_tail);
-        *v = next;
-        current = render_parts(&parts);
-    }
-    if fits(&current) {
-        return current;
-    }
-    let mut jchars: Vec<char> = current.chars().collect();
-    while jchars.len() > 5 {
-        let tail_len = ((jchars.len() - 2) / 3).max(2);
-        let head_len = jchars.len() - 2 - tail_len;
-        let mut next = Vec::with_capacity(head_len + 1 + tail_len);
-        next.extend_from_slice(&jchars[..head_len]);
-        next.push('…');
-        next.extend_from_slice(&jchars[jchars.len() - tail_len..]);
-        jchars = next;
-        let cand: String = jchars.iter().collect();
-        if fits(&cand) {
-            return cand;
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if width(&short(toks, mid)) <= max_w {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
         }
+        Some(short(toks, lo))
+    };
+    if let Some(s) = best(&toks) {
+        return s;
     }
-    current
+    let Some(main) = toks.iter().find(|t| t.starts_with("cert=")).or(toks.first()) else {
+        return String::new();
+    };
+    best(&[main]).unwrap_or_else(|| short(&[main], MIN))
+}
+
+/// Widths of the bridge table's columns before the parameters, and of the parameters:
+/// these get room for the ends of a key before the time of the last connection is shown
+/// next to its date.
+const BRIDGE_PARAMS_MIN: f32 = 158.0;
+const BRIDGE_DATE_W: f32 = 82.0;
+
+fn bridge_col_widths(avail: f32, gap: f32) -> ([f32; 6], f32) {
+    let mut cols = [56.0, 145.0, 92.0, BRIDGE_DATE_W, 114.0, 66.0];
+    let rest = |cols: &[f32; 6]| avail - cols.iter().sum::<f32>() - 6.0 * gap - 4.0;
+    if rest(&cols) < BRIDGE_PARAMS_MIN {
+        cols[4] = BRIDGE_DATE_W;
+    }
+    let params = rest(&cols).max(BRIDGE_PARAMS_MIN);
+    (cols, params)
 }
 
 /// Context data: the bridge health map shown in the bridge lists.
 pub const BRIDGE_HEALTH_ID: &str = "tcp_bridge_health";
+/// Context data: when each fallback directory was first recorded, by fingerprint.
+pub const FALLBACK_ADDED_ID: &str = "tcp_fallback_added";
+/// Context data: the [`FallbackState`] of each fallback directory, by line.
+const FALLBACK_STATE_ID: &str = "tcp_fallback_state";
+
+/// Whether Tor can use a fallback directory, as far as the panel knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FallbackState {
+    Usable,
+    /// On the list of excluded relays.
+    Excluded,
+    /// Not in the relay list.
+    Missing,
+    /// Did not answer a scan.
+    Unreachable,
+    /// The relay list is not loaded.
+    Unknown,
+}
+
+impl FallbackState {
+    fn may_be_used(self) -> bool {
+        matches!(self, Self::Usable | Self::Unknown)
+    }
+
+    /// Text and explanation.
+    fn texts(self) -> (&'static str, Option<&'static str>) {
+        let bad = crate::i18n::tr("settings.lists.fb_unusable");
+        match self {
+            Self::Usable => (crate::i18n::tr("settings.lists.fb_usable"), None),
+            Self::Excluded => (bad, Some(crate::i18n::tr("settings.lists.fb_excluded_tip"))),
+            Self::Missing => (bad, Some(crate::i18n::tr("settings.lists.fb_missing_tip"))),
+            Self::Unreachable => (bad, Some(crate::i18n::tr("settings.lists.fb_unreachable_tip"))),
+            Self::Unknown => ("—", Some(crate::i18n::tr("settings.lists.fb_unknown_tip"))),
+        }
+    }
+}
+
+/// The state of each of `lines`, in their order.
+fn fallback_states(lines: &[&str], cfg: &AppConfig, routers: &[RouterInfo]) -> Vec<FallbackState> {
+    let wanted: std::collections::HashSet<String> =
+        lines.iter().filter_map(|l| fallback_dir_fingerprint(l)).map(str::to_ascii_uppercase).collect();
+    let mut alive: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    for r in routers {
+        // Mostly upper case already, so thousands of relays need no copy.
+        let fp = if r.fingerprint.bytes().any(|b| b.is_ascii_lowercase()) {
+            std::borrow::Cow::Owned(r.fingerprint.to_ascii_uppercase())
+        } else {
+            std::borrow::Cow::Borrowed(r.fingerprint.as_str())
+        };
+        if wanted.contains(fp.as_ref()) {
+            alive.insert(fp.into_owned(), r.port_alive != Some(false));
+        }
+    }
+    lines
+        .iter()
+        .map(|l| {
+            if is_fallback_dir_excluded(l, cfg) {
+                return FallbackState::Excluded;
+            }
+            if routers.is_empty() {
+                return FallbackState::Unknown;
+            }
+            match fallback_dir_fingerprint(l).and_then(|fp| alive.get(&fp.to_ascii_uppercase())) {
+                Some(true) => FallbackState::Usable,
+                Some(false) => FallbackState::Unreachable,
+                None => FallbackState::Missing,
+            }
+        })
+        .collect()
+}
+
+/// Widths of the columns fingerprint and IPv6 (none when too narrow) in the `rem` points
+/// they share. The fingerprint needs `full` to be shown whole.
+fn fallback_fp_ipv6_widths(rem: f32, full: f32) -> (f32, Option<f32>) {
+    const FP_MIN: f32 = 84.0;
+    const V6_MIN: f32 = 110.0;
+    if rem < FP_MIN + V6_MIN {
+        return (rem.max(FP_MIN), None);
+    }
+    let fp = (rem * 0.55).clamp(FP_MIN, full).min(rem - V6_MIN);
+    (fp, Some(rem - fp))
+}
 
 fn local_datetime_from_unix(ts: i64) -> Option<time::OffsetDateTime> {
     if ts <= 0 {
@@ -679,14 +984,14 @@ fn render_bridge_rows(
         })
     });
     let h_id = Id::new((salt, "tbl_h"));
-    let mut cur_h = ui
+    let cur_h = ui
         .ctx()
         .data(|d| d.get_temp::<f32>(h_id).unwrap_or(max_h))
         .clamp(66.0, 560.0);
     let mono = |s: &str| RichText::new(s).monospace().size(11.5);
     // The address stands out: a lighter accent on dark backgrounds.
     let addr_col = if palette.dark { palette.accent.lerp_to_gamma(Color32::WHITE, 0.45) } else { palette.accent };
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 10, right: 6, top: 0, bottom: 4 }).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 4, right: 0, top: 0, bottom: 4 }).show(ui, |ui| {
         let tbl_avail = ui.available_width().max(180.0);
         let needs_vscroll = (rows.len() as f32) * 22.0 > cur_h;
         egui::ScrollArea::horizontal()
@@ -694,26 +999,21 @@ fn render_bridge_rows(
             .max_width(tbl_avail)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                let table_w = tbl_avail.max(660.0);
-                let gaps = 6.0 * ui.spacing().item_spacing.x;
-                let rem_w = (table_w - (56.0 + 145.0 + 92.0 + 82.0 + 114.0 + 72.0) - gaps - 4.0)
-                    .max(110.0);
+                let (cols, params_w) = bridge_col_widths(tbl_avail, ui.spacing().item_spacing.x);
+                let table_w = (cols.iter().sum::<f32>() + params_w + 6.0 * ui.spacing().item_spacing.x + 4.0).max(tbl_avail);
                 ui.set_min_width(table_w);
                 ui.set_max_width(table_w);
-                TableBuilder::new(ui)
-                    .id_salt((salt, "v2"))
+                let mut table = crate::widgets::table_for_width(ui, &format!("{salt}_v3"), table_w)
                     .striped(true)
                     .resizable(true)
                     .min_scrolled_height(0.0)
                     .max_scroll_height(cur_h)
-                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                    .column(Column::initial(56.0).at_least(36.0).clip(true))
-                    .column(Column::initial(145.0).at_least(70.0).clip(true))
-                    .column(Column::initial(92.0).at_least(55.0).clip(true))
-                    .column(Column::initial(82.0).at_least(64.0).clip(true))
-                    .column(Column::initial(114.0).at_least(80.0).clip(true))
-                    .column(Column::initial(72.0).at_least(52.0).clip(true))
-                    .column(Column::initial(rem_w).at_least(110.0).clip(true).resizable(false))
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+                for (w, min) in cols.into_iter().zip([36.0, 70.0, 55.0, 64.0, 64.0, 52.0]) {
+                    table = table.column(Column::initial(w).at_least(min).clip(true));
+                }
+                table
+                    .column(Column::initial(params_w).at_least(110.0).clip(true).resizable(false))
                     .header(20.0, |mut h| {
                         for key in [
                             "settings.bridges_card.col_type",
@@ -794,8 +1094,8 @@ fn render_bridge_rows(
                             });
 });
                             row.col(|ui| { anim.paint(ui, row_idx, br_keys[row_idx], |ui| {
-                                let fp = if b.fp.len() == 40 { format!("{}…{}", &b.fp[..8], &b.fp[36..]) } else { "—".into() };
-                                ui.add(egui::Label::new(mono(&fp).color(palette.text_primary)).truncate());
+                                let fp = if b.fp.is_empty() { "—" } else { b.fp.as_str() };
+                                crate::ident::label(ui, palette, fp, 11.5, palette.text_primary);
                             });
 });
                             row.col(|ui| { anim.paint(ui, row_idx, br_keys[row_idx], |ui| {
@@ -813,11 +1113,15 @@ fn render_bridge_rows(
 });
                             row.col(|ui| { anim.paint(ui, row_idx, br_keys[row_idx], |ui| {
                                 let last_ok = bh.map(|h| h.last_ok_unix).unwrap_or(0);
-                                let lbl = fmt_unix_dt(last_ok);
+                                // The date alone where the time has no room.
+                                let whole = fmt_unix_dt(last_ok);
+                                let narrow = ui.available_width() < 110.0;
+                                let lbl = if narrow { fmt_unix_date(last_ok) } else { whole.clone() };
                                 let col = if last_ok > 0 { palette.text_primary } else { palette.text_secondary };
-                                ui.centered_and_justified(|ui| {
-                                    ui.add(egui::Label::new(mono(&lbl).color(col)).truncate());
-                                });
+                                let r = ui.centered_and_justified(|ui| ui.add(egui::Label::new(mono(&lbl).color(col)).truncate())).inner;
+                                if narrow && last_ok > 0 {
+                                    r.on_hover_text(whole);
+                                }
                             });
 });
                             row.col(|ui| { anim.paint(ui, row_idx, br_keys[row_idx], |ui| {
@@ -891,7 +1195,9 @@ fn render_bridge_rows(
                                             // Strict clip at the boundary so long params never bleed behind 🔍.
                                             let clip = ui.max_rect().intersect(ui.clip_rect());
                                             ui.set_clip_rect(clip);
-                                            full(ui.add(egui::Label::new(mono(&abbr).color(palette.text_secondary)).truncate()));
+                                            let shown = param_heads(&b.params, abbr);
+                                            let job = crate::ident::job(&shown, &egui::FontId::monospace(11.5), palette.text_secondary, palette.accent);
+                                            full(ui.add(egui::Label::new(job).truncate()));
                                         },
                                     );
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -937,36 +1243,181 @@ fn render_bridge_rows(
                         });
                     });
             });
-        // Vertical drag-resize handle along the bottom border of the bridge table (exact visible width).
-        let resize_w = tbl_avail;
-        let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(resize_w, 8.0), egui::Sense::hover());
-        let bar_resp = ui.interact(bar_rect, Id::new((salt, "resize_bar")), egui::Sense::click_and_drag());
-        let active = bar_resp.dragged() || (!crate::widgets::hover_blocked_by_popup(ui) && bar_resp.hovered());
-        if bar_resp.dragged() {
-            cur_h = (cur_h + bar_resp.drag_delta().y).clamp(66.0, 560.0);
-        }
-        if bar_resp.double_clicked() {
-            cur_h = max_h;
-        }
-        ui.ctx().data_mut(|d| d.insert_temp(h_id, cur_h));
-        if ui.is_rect_visible(bar_rect) {
-            let line_col = if active { palette.accent } else { palette.border_subtle };
-            let y = bar_rect.center().y;
-            ui.painter().line_segment(
-                [egui::pos2(bar_rect.left(), y), egui::pos2(bar_rect.right(), y)],
-                egui::Stroke::new(if active { 2.0_f32 } else { 1.0_f32 }, line_col),
-            );
-            let pill = egui::Rect::from_center_size(bar_rect.center(), egui::vec2(32.0, 2.5));
-            ui.painter().rect_filled(
-                pill,
-                egui::CornerRadius::same(2),
-                if active { palette.accent } else { palette.text_secondary.gamma_multiply(0.55) },
-            );
-        }
-        bar_resp
-            .on_hover_cursor(egui::CursorIcon::ResizeVertical)
-            .on_hover_text(crate::i18n::tr("settings.bridges_card.resize_tip"));
+        list_height_handle(ui, palette, salt, tbl_avail, cur_h, max_h);
     });
+}
+
+/// Handle along the bottom of a list: drag to change its height, double-click for the
+/// default one.
+fn list_height_handle(ui: &mut Ui, palette: &FluentPalette, salt: &str, width: f32, mut cur_h: f32, max_h: f32) {
+    let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(width, 8.0), egui::Sense::hover());
+    let bar_resp = ui.interact(bar_rect, Id::new((salt, "resize_bar")), egui::Sense::click_and_drag());
+    let active = bar_resp.dragged() || (!crate::widgets::hover_blocked_by_popup(ui) && bar_resp.hovered());
+    if bar_resp.dragged() {
+        cur_h = (cur_h + bar_resp.drag_delta().y).clamp(66.0, 560.0);
+    }
+    if bar_resp.double_clicked() {
+        cur_h = max_h;
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(Id::new((salt, "tbl_h")), cur_h));
+    if ui.is_rect_visible(bar_rect) {
+        let line_col = if active { palette.accent } else { palette.border_subtle };
+        let y = bar_rect.center().y;
+        ui.painter().line_segment(
+            [egui::pos2(bar_rect.left(), y), egui::pos2(bar_rect.right(), y)],
+            egui::Stroke::new(if active { 2.0_f32 } else { 1.0_f32 }, line_col),
+        );
+        let pill = egui::Rect::from_center_size(bar_rect.center(), egui::vec2(32.0, 2.5));
+        ui.painter().rect_filled(
+            pill,
+            egui::CornerRadius::same(2),
+            if active { palette.accent } else { palette.text_secondary.gamma_multiply(0.55) },
+        );
+    }
+    bar_resp
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+        .on_hover_text(crate::i18n::tr("settings.bridges_card.resize_tip"));
+}
+
+/// The fallback directories as a table like the bridge list: one column each for the
+/// address, the fingerprint and the IPv6 address; the full line is in the hover text.
+/// `list_date`: when the whole list was made; without it each entry has its own date.
+fn render_fallback_rows(ui: &mut Ui, palette: &FluentPalette, rows: &[FallbackCols], salt: &str, max_h: f32, list_date: Option<i64>) {
+    if rows.is_empty() {
+        return;
+    }
+    const ROW_H: f32 = 22.0;
+    const STATE_W: f32 = 52.0;
+    const ADDR_W: f32 = 150.0;
+    const DATE_W: f32 = 82.0;
+    let cur_h = ui.ctx().data(|d| d.get_temp::<f32>(Id::new((salt, "tbl_h"))).unwrap_or(max_h)).clamp(66.0, 560.0);
+    let states: std::sync::Arc<std::collections::HashMap<String, FallbackState>> =
+        ui.ctx().data(|d| d.get_temp(Id::new(FALLBACK_STATE_ID))).unwrap_or_default();
+    let added: std::collections::BTreeMap<String, i64> = ui.ctx().data(|d| d.get_temp(Id::new(FALLBACK_ADDED_ID))).unwrap_or_default();
+    let mono = |s: &str, c: Color32| egui::Label::new(RichText::new(s).monospace().size(11.5).color(c)).truncate();
+    let addr_col = if palette.dark { palette.accent.lerp_to_gamma(Color32::WHITE, 0.45) } else { palette.accent };
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 4, right: 0, top: 0, bottom: 4 }).show(ui, |ui| {
+        let tbl_w = ui.available_width().max(180.0);
+        // Room for the scroll bar beside the last column.
+        let fixed = STATE_W + ADDR_W + DATE_W + 4.0 * ui.spacing().item_spacing.x + 16.0;
+        let whole_fp = ui.painter().layout_no_wrap("0".repeat(40), egui::FontId::monospace(11.5), Color32::WHITE);
+        let fp_full = whole_fp.size().x + 4.0;
+        let (fp_w, v6_w) = fallback_fp_ipv6_widths(tbl_w - fixed, fp_full);
+        let table_salt = format!("{salt}_{}", if v6_w.is_some() { "v6" } else { "narrow" });
+        let mut table = crate::widgets::table_for_width(ui, &table_salt, tbl_w)
+            .striped(true)
+            .resizable(true)
+            .auto_shrink([false, true])
+            .min_scrolled_height(0.0)
+            .max_scroll_height(cur_h)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Column::initial(STATE_W).at_least(40.0).clip(true))
+            .column(Column::initial(ADDR_W).at_least(70.0).clip(true))
+            .column(Column::initial(fp_w).at_least(70.0).clip(true))
+            .column(Column::initial(DATE_W).at_least(64.0).clip(true).resizable(v6_w.is_some()));
+        if let Some(w) = v6_w {
+            table = table.column(Column::initial(w).at_least(70.0).clip(true).resizable(false));
+        }
+        let mut titles = vec!["settings.lists.col_state", "settings.bridges_card.col_address", "settings.bridges_card.col_fingerprint", if list_date.is_some() { "settings.lists.fb_col_list_date" } else { "settings.bridges_card.col_added" }];
+        if v6_w.is_some() {
+            titles.push("settings.lists.col_ipv6");
+        }
+        table
+            .header(20.0, |mut h| {
+                for key in titles {
+                    h.col(|ui| {
+                        ui.add(egui::Label::new(RichText::new(crate::i18n::tr(key)).size(11.5).color(palette.text_secondary)).truncate());
+                    });
+                }
+            })
+            .body(|mut body| {
+                let keys: Vec<u64> = rows.iter().map(|r| crate::list_anim::key(&r.line)).collect();
+                let mut anim = crate::list_anim::ListAnim::begin(
+                    body.ui_mut().ctx(),
+                    Id::new((salt, "anim")),
+                    crate::list_anim::key(&keys),
+                    0,
+                    0,
+                    ROW_H,
+                    || keys.clone(),
+                );
+                anim.set_viewport(body.ui_mut());
+                body.rows(ROW_H, rows.len(), |mut row| {
+                    let i = row.index();
+                    let b = &rows[i];
+                    let whole = || RichText::new(&b.line).monospace();
+                    let state = states.get(&b.line).copied().unwrap_or(FallbackState::Unknown);
+                    row.col(|ui| {
+                        anim.paint(ui, i, keys[i], |ui| {
+                            let (text, tip) = state.texts();
+                            let col = match state {
+                                FallbackState::Usable => palette.status_ok,
+                                FallbackState::Unknown => palette.text_secondary,
+                                _ => palette.status_warn,
+                            };
+                            let r = ui.add(egui::Label::new(RichText::new(text).size(11.5).color(col)).truncate());
+                            if let Some(tip) = tip {
+                                r.on_hover_text(tip);
+                            }
+                        });
+                    });
+                    row.col(|ui| {
+                        anim.paint(ui, i, keys[i], |ui| {
+                            ui.add(mono(&b.addr, addr_col)).on_hover_text(whole());
+                        });
+                    });
+                    row.col(|ui| {
+                        anim.paint(ui, i, keys[i], |ui| {
+                            crate::ident::label(ui, palette, &b.fp, 11.5, palette.text_primary);
+                        });
+                    });
+                    row.col(|ui| {
+                        anim.paint(ui, i, keys[i], |ui| {
+                            let at = list_date.unwrap_or_else(|| added.get(&b.fp.to_ascii_uppercase()).copied().unwrap_or(0));
+                            let r = ui.add(mono(&fmt_unix_date(at), palette.text_secondary));
+                            if at > 0 {
+                                let dt = fmt_unix_dt(at);
+                                r.on_hover_text(match list_date {
+                                    Some(_) => crate::trf!("settings.lists.fb_list_date_tip", dt = dt),
+                                    None => crate::trf!("settings.lists.fb_added_tip", dt = dt),
+                                });
+                            }
+                        });
+                    });
+                    if v6_w.is_some() {
+                        row.col(|ui| {
+                            anim.paint(ui, i, keys[i], |ui| {
+                                let ipv6 = if b.ipv6.is_empty() { "—" } else { b.ipv6.as_str() };
+                                ui.add(mono(ipv6, palette.text_secondary)).on_hover_text(whole());
+                            });
+                        });
+                    }
+                });
+            });
+        list_height_handle(ui, palette, salt, tbl_w, cur_h, max_h);
+    });
+}
+
+/// Summary of a list on one line of width `max_w`: all entries when they fit, else as many
+/// of the first ones as do (at least one). `text` words the summary for the number of
+/// entries shown and their joined text.
+fn entries_that_fit(items: &[String], max_w: f32, width: impl Fn(&str) -> f32, text: impl Fn(usize, &str) -> String) -> String {
+    let Some(first) = items.first() else {
+        return String::new();
+    };
+    let mut shown = first.clone();
+    let mut best = text(1, &shown);
+    for (i, item) in items.iter().enumerate().skip(1) {
+        shown.push_str(", ");
+        shown.push_str(item);
+        let summary = text(i + 1, &shown);
+        if width(&summary) <= max_w {
+            best = summary;
+        } else if width(&shown) > max_w {
+            break;
+        }
+    }
+    best
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1021,11 +1472,6 @@ pub(crate) fn win11_hosts_style_list_row_core_ex(
     // Several entries: "Manage" opens the list manager (single values say "Edit").
     let edit_lbl = crate::i18n::tr("settings.list.manage");
     let unset_lbl = crate::i18n::tr("settings.win11_text_setting_row_inner.not_set");
-    let mut summary = if items.is_empty() {
-        unset_lbl.to_string()
-    } else if items.len() <= 2 {
-        items.join(", ")
-    } else { crate::trf!("settings.win11_hosts_style_list_row_core.entries", a0 = items[0], a1 = items[1], a2 = items.len()) };
     // Node lists: how many entries are whole countries and how many single relays /
     // addresses.
     let n_cc = tcp_core::config::ListsConfig::countries_in(items).len();
@@ -1033,16 +1479,31 @@ pub(crate) fn win11_hosts_style_list_row_core_ex(
         let t = e.trim().trim_start_matches('$');
         n_cc > 0 || (t.len() == 40 && t.chars().all(|c| c.is_ascii_hexdigit()))
     });
-    if !items.is_empty() && looks_like_node_list {
-        let shown = if items.len() <= 2 { items.join(", ") } else { format!("{}, {} …", items[0], items[1]) };
-        summary = crate::trf!(
-            "settings.win11_hosts_style_list_row_core.node_list_counts",
-            shown = shown,
-            countries = n_cc,
-            nodes = items.len() - n_cc,
-            total = items.len()
-        );
-    }
+    let mut summary = if items.is_empty() {
+        unset_lbl.to_string()
+    } else {
+        let max_w = ui.available_width() - crate::widgets::edit_row_reserve(enabled.is_some());
+        let painter = ui.painter();
+        // Random texts count in their shortest form; the row then shows as much as fits.
+        let width = |s: &str| painter.layout_no_wrap(crate::ident::shortest(s).text, egui::FontId::proportional(12.0), Color32::WHITE).size().x;
+        let total = items.len();
+        entries_that_fit(items, max_w, width, |n, shown| {
+            if looks_like_node_list {
+                let shown = if n < total { format!("{shown} …") } else { shown.to_string() };
+                crate::trf!(
+                    "settings.win11_hosts_style_list_row_core.node_list_counts",
+                    shown = shown,
+                    countries = n_cc,
+                    nodes = total - n_cc,
+                    total = total
+                )
+            } else if n < total {
+                crate::trf!("settings.win11_hosts_style_list_row_core.entries", shown = shown, total = total)
+            } else {
+                shown.to_string()
+            }
+        })
+    };
     // Bridge lines are shown one per line in aligned columns instead of joined text.
     // (Only lines with a transport or a fingerprint count, so port lists like
     // "*:443" keep the plain summary.)
@@ -1052,7 +1513,9 @@ pub(crate) fn win11_hosts_style_list_row_core_ex(
         .filter(|b| !b.transport.is_empty() || !b.fp.is_empty())
         .collect();
     let as_bridges = !items.is_empty() && bridge_rows.len() == items.len();
-    if as_bridges {
+    let fallback_rows: Vec<FallbackCols> = items.iter().filter_map(|l| FallbackCols::parse(l)).collect();
+    let as_fallbacks = !items.is_empty() && fallback_rows.len() == items.len();
+    if as_bridges || as_fallbacks {
         summary.clear();
     }
     let draft_id = id.with("hosts_draft");
@@ -1067,6 +1530,8 @@ pub(crate) fn win11_hosts_style_list_row_core_ex(
     if as_bridges {
         let shown_pins: Vec<String> = pins.as_deref().cloned().unwrap_or_default();
         render_bridge_rows(ui, palette, &bridge_rows, table_salt, 6.0 * 22.0, &shown_pins, 0, None);
+    } else if as_fallbacks {
+        render_fallback_rows(ui, palette, &fallback_rows, "custom_fb_tbl", 6.0 * 22.0, None);
     }
     let pins_id = id.with("hosts_pins");
     if edit_clicked {
@@ -1119,13 +1584,17 @@ pub(crate) fn win11_hosts_style_list_row_core_ex(
                         sub_state = Some((None, String::new()));
                     }
                     ui.add_space(6.0);
+                    let count = crate::trf!("settings.win11_hosts_style_list_row_core.entries_2", a0 = draft.len());
+                    let at_end = crate::widgets::text_width(ui, &count, 12.0)
+                        + crate::widgets::flat_button_width(ui, Some("🗑"), crate::i18n::tr("settings.win11_hosts_style_list_row_core.clear_all"));
+                    let search_w = (ui.available_width() - at_end - 8.0 - 3.0 * ui.spacing().item_spacing.x).clamp(80.0, 180.0);
                     fluent_text_edit(
                         ui,
                         palette,
                         &mut search,
                         crate::i18n::tr("settings.win11_hosts_style_list_row_core.filter_entries"),
                         false,
-                        180.0,
+                        search_w,
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if fluent_flat_text_button(
@@ -1141,7 +1610,7 @@ pub(crate) fn win11_hosts_style_list_row_core_ex(
                         }
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new(crate::trf!("settings.win11_hosts_style_list_row_core.entries_2", a0 = draft.len()))
+                            RichText::new(count)
                             .size(12.0)
                             .color(palette.text_secondary),
                         );
@@ -1206,7 +1675,7 @@ pub(crate) fn win11_hosts_style_list_row_core_ex(
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
-                                            let mut left_w = if matched_router.is_some() { 260.0 } else { 440.0 };
+                                            let mut left_w: f32 = if matched_router.is_some() { 260.0 } else { 440.0 };
                                             if pinning {
                                                 left_w -= 52.0;
                                                 if can_drag {
@@ -1237,20 +1706,15 @@ pub(crate) fn win11_hosts_style_list_row_core_ex(
                                                 }
                                                 r.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
                                             }
+                                            // The two buttons at the end keep their place.
+                                            const BUTTONS_W: f32 = 130.0;
+                                            let info_w = if matched_router.is_some() { 110.0 } else { 0.0 };
+                                            left_w = left_w.min(ui.available_width() - BUTTONS_W - info_w).max(80.0);
                                             ui.allocate_ui_with_layout(
                                                 egui::vec2(left_w, 22.0),
                                                 egui::Layout::left_to_right(egui::Align::Center),
                                                 |ui| {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(&item_val)
-                                                                .monospace()
-                                                                .size(12.5)
-                                                                .color(palette.text_primary),
-                                                        )
-                                                        .truncate(),
-                                                    )
-                                                    .on_hover_text(&item_val);
+                                                    crate::ident::label(ui, palette, &item_val, 12.5, palette.text_primary);
                                                 },
                                             );
                                             if let Some(r) = matched_router {
@@ -1264,14 +1728,10 @@ pub(crate) fn win11_hosts_style_list_row_core_ex(
                                                 } else {
                                                     format!("{} ({ip_s})", r.nickname)
                                                 };
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(info_s)
-                                                            .size(12.0)
-                                                            .color(palette.text_secondary),
-                                                    )
-                                                    .truncate(),
-                                                );
+                                                let space = (ui.available_width() - BUTTONS_W).max(0.0);
+                                                ui.allocate_ui_with_layout(egui::vec2(space, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                                    ui.add(egui::Label::new(RichText::new(info_s).size(12.0).color(palette.text_secondary)).truncate());
+                                                });
                                             }
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                 if fluent_flat_text_button(
@@ -1613,6 +2073,7 @@ pub struct SettingsViewParams<'a> {
     pub hs_prom_error: Option<&'a str>,
     pub bridges_text: &'a mut String,
     pub moat: &'a mut MoatView,
+    pub fallback: &'a FallbackView,
     pub builtin_cache: &'a tcp_core::moat::BuiltinBridgesCache,
     pub onion_draft: &'a mut OnionAuthDraft,
     pub upnp_status: &'a mut String,
@@ -1688,7 +2149,7 @@ fn settings_breadcrumb(
                 }
             }
             ui.label(RichText::new("›").size(22.0).color(palette.text_secondary));
-            ui.label(RichText::new(cur.title(t)).size(22.0).strong());
+            ui.add(egui::Label::new(RichText::new(cur.title(t)).size(22.0).strong()).truncate());
         }
     });
 }
@@ -1853,7 +2314,7 @@ pub fn render_settings_page(
                 None => {
                     if page == NavPage::Network {
                         fluent_card(ui, palette, |ui| {
-                            ui.horizontal_wrapped(|ui| {
+                            crate::reflow::wrapped(ui, |ui| {
                                 ui.spacing_mut().interact_size.y = 28.0;
                                 crate::widgets::title_hint(
                                     ui,
@@ -2451,7 +2912,7 @@ pub fn render_settings_page(
                 );
                 ui.add_space(8.0);
             }
-            action = render_lists(ui, palette, p.t, p.cfg, p.routers, p.tor_data_dir, p.onion_draft);
+            action = render_lists(ui, palette, p.t, p.cfg, p.routers, p.tor_data_dir, p.onion_draft, p.fallback, p.tor_running);
             if let Some(a) = crate::views::advanced::render_nodes_advanced(ui, palette, p.t, p.cfg, p.routers) {
                 action = Some(a);
             }
@@ -2627,9 +3088,6 @@ fn render_general(
                 row_label(ui, palette, t.lbl_interface_lang);
                 fluent_dropdown(ui, palette, Id::new("lang_dd"), &mut cfg.general.language, languages, 180.0);
             });
-            ui.add_space(4.0);
-            fluent_setting_toggle_row(ui, palette, &mut cfg.general.hide_ipv6_in_lists, t.tog_hide_ipv6);
-            fluent_setting_toggle_row(ui, palette, &mut cfg.general.clear_previous_search_query, t.tog_clear_search);
         });
         ui.add_space(10.0);
         fluent_card(ui, palette, |ui| {
@@ -2825,35 +3283,42 @@ fn render_general(
             .on_disabled_hover_text(crate::i18n::tr("settings.general.without_write_log_file_log_lives"));
         });
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            row_label(ui, palette, t.lbl_log_level);
-            let levels = [
-                ("err".to_string(), t.lvl_err),
-                ("warn".to_string(), t.lvl_warn),
-                ("notice".to_string(), t.lvl_notice),
-                ("info".to_string(), t.lvl_info),
-                ("debug".to_string(), t.lvl_debug),
-            ];
-            fluent_dropdown(ui, palette, Id::new("log_lvl"), &mut cfg.general.log_level, &levels, 110.0);
-            ui.add_enabled_ui(cfg.general.log_write_file, |ui| {
-                row_label(ui, palette, t.lbl_log_split);
-                let splits = [
-                    (tcp_core::config::LogSplitMode::None, t.split_none),
-                    (tcp_core::config::LogSplitMode::Monthly, t.split_monthly),
-                    (tcp_core::config::LogSplitMode::Weekly, t.split_weekly),
-                    (tcp_core::config::LogSplitMode::Daily, t.split_daily),
+        crate::reflow::wrapped(ui, |ui| {
+            crate::widgets::row_group(ui, Id::new("log_lvl_grp"), |ui| {
+                row_label(ui, palette, t.lbl_log_level);
+                let levels = [
+                    ("err".to_string(), t.lvl_err),
+                    ("warn".to_string(), t.lvl_warn),
+                    ("notice".to_string(), t.lvl_notice),
+                    ("info".to_string(), t.lvl_info),
+                    ("debug".to_string(), t.lvl_debug),
                 ];
-                fluent_dropdown(ui, palette, Id::new("gen_log_split_dd"), &mut cfg.general.log_split_mode, &splits, 110.0);
-                row_label(ui, palette, t.lbl_log_auto_del);
-                let del_opts = [
-                    (-1i64, t.del_never),
-                    (0, t.del_on_start),
-                    (24, t.del_1d),
-                    (168, t.del_1w),
-                    (730, t.del_1m),
-                    (8760, t.del_1y),
-                ];
-                fluent_dropdown(ui, palette, Id::new("gen_log_del_dd"), &mut cfg.general.log_auto_delete_hours, &del_opts, 130.0);
+                fluent_dropdown(ui, palette, Id::new("log_lvl"), &mut cfg.general.log_level, &levels, 110.0);
+            });
+            crate::widgets::row_group(ui, Id::new("gen_log_split_grp"), |ui| {
+                ui.add_enabled_ui(cfg.general.log_write_file, |ui| {
+                    row_label(ui, palette, t.lbl_log_split);
+                    let splits = [
+                        (tcp_core::config::LogSplitMode::Monthly, t.split_monthly),
+                        (tcp_core::config::LogSplitMode::Weekly, t.split_weekly),
+                        (tcp_core::config::LogSplitMode::Daily, t.split_daily),
+                    ];
+                    fluent_dropdown(ui, palette, Id::new("gen_log_split_dd"), &mut cfg.general.log_split_mode, &splits, 110.0);
+                });
+            });
+            crate::widgets::row_group(ui, Id::new("gen_log_del_grp"), |ui| {
+                ui.add_enabled_ui(cfg.general.log_write_file, |ui| {
+                    row_label(ui, palette, t.lbl_log_auto_del);
+                    let del_opts = [
+                        (-1i64, t.del_never),
+                        (0, t.del_on_start),
+                        (24, t.del_1d),
+                        (168, t.del_1w),
+                        (730, t.del_1m),
+                        (8760, t.del_1y),
+                    ];
+                    fluent_dropdown(ui, palette, Id::new("gen_log_del_dd"), &mut cfg.general.log_auto_delete_hours, &del_opts, 130.0);
+                });
             });
         });
     });
@@ -3335,7 +3800,7 @@ fn render_network(
                     let (mark, mark_resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
                     crate::widgets::paint_help_mark(ui.painter(), mark.center(), mark_resp.hovered());
                     crate::widgets::pinned_hint(ui.ctx(), Id::new("net_auto_rotate_help"), mark, tip);
-                    mark_resp.on_hover_text(tip);
+                    mark_resp.outer_tip(tip);
                 });
                 ui.add_space(4.0);
                 let items = [
@@ -3461,29 +3926,35 @@ fn render_network(
     ui.add_space(10.0);
     fluent_card(ui, palette, |ui| {
         fluent_section_heading(ui, palette, crate::i18n::tr("settings.network.grp_conflux"));
-        ui.horizontal_wrapped(|ui| {
-            row_label_hint(ui, palette, t.lbl_conflux_split,
-                crate::i18n::tr("settings.network.conflux_confluxenabled_send_one_connection_over"),
-            );
-            fluent_dropdown(ui, palette, Id::new("conflux_en"), &mut cfg.network.conflux_enabled, &ab, 110.0);
-            row_label(ui, palette, t.lbl_conflux_ux);
-            let uxs = [
-                (ConfluxUx::Throughput, t.ux_throughput),
-                (ConfluxUx::Latency, t.ux_latency),
-                (ConfluxUx::ThroughputLowMem, t.ux_throughput_lowmem),
-                (ConfluxUx::LatencyLowMem, t.ux_latency_lowmem),
-            ];
-            fluent_dropdown(ui, palette, Id::new("conflux_ux"), &mut cfg.network.conflux_client_ux, &uxs, 175.0);
+        crate::reflow::wrapped(ui, |ui| {
+            crate::widgets::row_group(ui, Id::new("conflux_en_grp"), |ui| {
+                row_label_hint(ui, palette, t.lbl_conflux_split,
+                    crate::i18n::tr("settings.network.conflux_confluxenabled_send_one_connection_over"),
+                );
+                fluent_dropdown(ui, palette, Id::new("conflux_en"), &mut cfg.network.conflux_enabled, &ab, 110.0);
+            });
+            crate::widgets::row_group(ui, Id::new("conflux_ux_grp"), |ui| {
+                row_label(ui, palette, t.lbl_conflux_ux);
+                let uxs = [
+                    (ConfluxUx::Throughput, t.ux_throughput),
+                    (ConfluxUx::Latency, t.ux_latency),
+                    (ConfluxUx::ThroughputLowMem, t.ux_throughput_lowmem),
+                    (ConfluxUx::LatencyLowMem, t.ux_latency_lowmem),
+                ];
+                fluent_dropdown(ui, palette, Id::new("conflux_ux"), &mut cfg.network.conflux_client_ux, &uxs, 175.0);
+            });
         });
     });
     ui.add_space(10.0);
     fluent_card(ui, palette, |ui| {
         fluent_section_heading(ui, palette, crate::i18n::tr("settings.network.grp_padding"));
-        ui.horizontal_wrapped(|ui| {
-            row_label_hint(ui, palette, t.lbl_conn_padding,
-                crate::i18n::tr("settings.network.connectionpadding_send_dummy_padding_between_you"),
-            );
-            fluent_dropdown(ui, palette, Id::new("conn_pad"), &mut cfg.network.connection_padding, &ab, 110.0);
+        crate::reflow::wrapped(ui, |ui| {
+            crate::widgets::row_group(ui, Id::new("conn_pad_grp"), |ui| {
+                row_label_hint(ui, palette, t.lbl_conn_padding,
+                    crate::i18n::tr("settings.network.connectionpadding_send_dummy_padding_between_you"),
+                );
+                fluent_dropdown(ui, palette, Id::new("conn_pad"), &mut cfg.network.connection_padding, &ab, 110.0);
+            });
         });
         fluent_setting_toggle_row(ui, palette, &mut cfg.network.reduced_connection_padding, t.tog_red_conn_pad)
             .help(crate::i18n::tr("settings.network.reducedconnectionpadding_send_fewer_padding_cells_save"));
@@ -3532,7 +4003,7 @@ fn render_bridges_card(
                 cached.to_vec()
             }
         };
-        ui.horizontal_wrapped(|ui| {
+        crate::reflow::wrapped(ui, |ui| {
             ui.spacing_mut().interact_size.y = 28.0;
             fluent_toggle(
                 ui,
@@ -3542,27 +4013,27 @@ fn render_bridges_card(
             )
             .help(bridges_hint());
             ui.add_space(12.0);
-            crate::widgets::row_label_hint(
-                ui,
-                palette,
-                t.lbl_type,
-                crate::i18n::tr("settings.bridges_card.type_hint"),
-            );
-            let mut mode_idx = usize::from(cfg.network.bridge_mode == BridgeMode::Custom);
-            if crate::widgets::fluent_segmented(
-                ui,
-                palette,
-                Id::new("bridge_source_mode_seg"),
-                &mut mode_idx,
-                &[t.br_builtin, t.br_custom],
-            ) {
-                cfg.network.bridge_mode = if mode_idx == 0 {
-                    BridgeMode::BuiltIn
-                } else {
-                    BridgeMode::Custom
-                };
-                action = Some(SettingsAction::SaveConfig);
-            }
+            crate::widgets::row_group(ui, Id::new("bridge_mode_grp"), |ui| {
+                crate::widgets::row_label_hint(ui, palette,
+                    t.lbl_type,
+                    crate::i18n::tr("settings.bridges_card.type_hint"),
+                );
+                let mut mode_idx = usize::from(cfg.network.bridge_mode == BridgeMode::Custom);
+                if crate::widgets::fluent_segmented(
+                    ui,
+                    palette,
+                    Id::new("bridge_source_mode_seg"),
+                    &mut mode_idx,
+                    &[t.br_builtin, t.br_custom],
+                ) {
+                    cfg.network.bridge_mode = if mode_idx == 0 {
+                        BridgeMode::BuiltIn
+                    } else {
+                        BridgeMode::Custom
+                    };
+                    action = Some(SettingsAction::SaveConfig);
+                }
+            });
             if cfg.network.bridge_mode == BridgeMode::BuiltIn {
                 let kind_idx = tcp_core::moat::BUILTIN_KINDS.iter().position(|k| *k == cfg.network.builtin_bridge_kind).unwrap_or(0) as i32;
                 ui.ctx().data_mut(|d| d.insert_temp(Id::new(("builtin_br_tbl", "order")), kind_idx));
@@ -3589,13 +4060,7 @@ fn render_bridges_card(
                 .iter()
                 .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
                 .count();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(crate::trf!("settings.bridges_card.available", total_br = avail))
-                        .size(12.5)
-                        .color(palette.text_secondary),
-                );
-            });
+            crate::widgets::trailing_note(ui, palette, crate::trf!("settings.bridges_card.available", total_br = avail));
         });
         let active_lines: Vec<String> = match cfg.network.bridge_mode {
             BridgeMode::BuiltIn => builtin_lines(&cfg.network.builtin_bridge_kind),
@@ -3657,19 +4122,20 @@ fn render_bridges_card(
                 let age = format!("{when}, {rel}");
                 crate::trf!("settings.moat.source_online", age = age, route = moat_route_label(&builtin_cache.route))
             };
-            ui.horizontal_wrapped(|ui| {
+            crate::reflow::wrapped(ui, |ui| {
                 crate::widgets::title_hint(ui, palette, crate::i18n::tr("settings.moat.builtin_title"), 13.5, true, crate::i18n::tr("settings.moat.builtin_hint"));
                 ui.label(RichText::new(src).size(12.5).color(palette.text_secondary));
             });
-            ui.horizontal_wrapped(|ui| {
+            crate::reflow::wrapped(ui, |ui| {
                 moat_route_dropdown(ui, palette, cfg);
                 let busy = moat.busy == Some(MoatJobKind::Builtin);
+                let lbl = if busy {
+                    crate::i18n::tr("settings.moat.updating")
+                } else {
+                    crate::i18n::tr("settings.moat.update_builtin")
+                };
+                crate::widgets::wrap_before_flat_button(ui, "⟳", lbl);
                 ui.add_enabled_ui(moat.busy.is_none(), |ui| {
-                    let lbl = if busy {
-                        crate::i18n::tr("settings.moat.updating")
-                    } else {
-                        crate::i18n::tr("settings.moat.update_builtin")
-                    };
                     if fluent_flat_text_button(ui, palette, Id::new("moat_update_builtin"), Some("⟳"), lbl).clicked() {
                         action = Some(SettingsAction::MoatUpdateBuiltin);
                     }
@@ -3702,7 +4168,7 @@ fn render_bridges_card(
                         .count()
                 })
                 .unwrap_or(0);
-            ui.horizontal_wrapped(|ui| {
+            crate::reflow::wrapped(ui, |ui| {
                 ui.label(RichText::new(crate::i18n::tr("settings.moat.builtin_readonly")).size(12.0).color(palette.text_secondary));
                 if !rows.is_empty() && failing_n > 0 && failing_n < rows.len() {
                     ui.label(
@@ -3731,15 +4197,17 @@ fn render_bridges_card(
             );
         } else {
             // Ways to request bridges of one's own.
-            ui.horizontal_wrapped(|ui| {
+            crate::reflow::wrapped(ui, |ui| {
                 ui.spacing_mut().interact_size.y = 28.0;
-                row_label(ui, palette, t.lbl_get_custom_bridge);
-                let bt_opts = [
-                    ("obfs4".to_string(), "obfs4"),
-                    ("webtunnel".to_string(), "webtunnel"),
-                    ("vanilla".to_string(), t.br_no_pt),
-                ];
-                fluent_dropdown(ui, palette, Id::new("req_br_type_dd"), &mut cfg.network.request_bridge_type, &bt_opts, 125.0);
+                crate::widgets::row_group(ui, Id::new("req_br_type_grp"), |ui| {
+                    row_label(ui, palette, t.lbl_get_custom_bridge);
+                    let bt_opts = [
+                        ("obfs4".to_string(), "obfs4"),
+                        ("webtunnel".to_string(), "webtunnel"),
+                        ("vanilla".to_string(), t.br_no_pt),
+                    ];
+                    fluent_dropdown(ui, palette, Id::new("req_br_type_dd"), &mut cfg.network.request_bridge_type, &bt_opts, 125.0);
+                });
                 fluent_checkbox(ui, palette, &mut cfg.network.request_ipv6_bridges, crate::i18n::tr("settings.bridges_card.ipv6_web_only"));
                 if fluent_flat_text_button(
                     ui,
@@ -3945,19 +4413,21 @@ fn render_bridges_card(
         ui.add_space(4.0);
         fluent_card_divider(ui, palette);
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            crate::widgets::row_label_hint(ui, palette, t.lbl_priority, crate::i18n::tr("settings.bridges_card.priority_hint"));
-            // Bridges carry no bandwidth figures (they are never probed): that mode
-            // ordered like the list.
-            if cfg.network.bridges_priority == BridgePriorityMode::Bandwidth {
-                cfg.network.bridges_priority = BridgePriorityMode::Order;
-            }
-            let bp = [
-                (BridgePriorityMode::Order, t.prio_order),
-                (BridgePriorityMode::Ping, t.prio_ping),
-                (BridgePriorityMode::Random, t.prio_random),
-            ];
-            fluent_dropdown(ui, palette, Id::new("br_prio"), &mut cfg.network.bridges_priority, &bp, 130.0);
+        crate::reflow::wrapped(ui, |ui| {
+            crate::widgets::row_group(ui, Id::new("br_prio_grp"), |ui| {
+                crate::widgets::row_label_hint(ui, palette, t.lbl_priority, crate::i18n::tr("settings.bridges_card.priority_hint"));
+                // Bridges carry no bandwidth figures (they are never probed): that mode
+                // ordered like the list.
+                if cfg.network.bridges_priority == BridgePriorityMode::Bandwidth {
+                    cfg.network.bridges_priority = BridgePriorityMode::Order;
+                }
+                let bp = [
+                    (BridgePriorityMode::Order, t.prio_order),
+                    (BridgePriorityMode::Ping, t.prio_ping),
+                    (BridgePriorityMode::Random, t.prio_random),
+                ];
+                fluent_dropdown(ui, palette, Id::new("br_prio"), &mut cfg.network.bridges_priority, &bp, 130.0);
+            });
         });
         let is_custom_mode = cfg.network.bridge_mode == BridgeMode::Custom;
         let exclude_tip = if is_custom_mode {
@@ -3993,7 +4463,7 @@ fn render_bridges_card(
                     let (mark, mark_resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
                     crate::widgets::paint_help_mark(ui.painter(), mark.center(), mark_resp.hovered());
                     crate::widgets::pinned_hint(ui.ctx(), Id::new("net_br_scan_help"), mark, tip);
-                    mark_resp.on_hover_text(tip);
+                    mark_resp.outer_tip(tip);
                 });
                 ui.add_space(4.0);
                 let mut br_items = vec![
@@ -4709,6 +5179,32 @@ fn count_list_countries(list: &[String]) -> usize {
     tcp_core::config::ListsConfig::countries_in(list).len()
 }
 
+/// Width of a country table column headed by `icon` and `text`: never narrower than the
+/// heading, which is longer in some languages.
+fn icon_heading_width(fonts: &egui::text::Fonts, icon: &str, text: &str, min: f32) -> f32 {
+    let job = colored_icon_text(icon, egui::Color32::WHITE, text, egui::Color32::WHITE);
+    (fonts.layout_job(job).size().x + 18.0).max(min)
+}
+
+#[cfg(test)]
+mod country_heading_tests {
+    use super::{colored_icon_text, icon_heading_width};
+
+    #[test]
+    fn the_exclude_and_favorite_headings_are_not_cut() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |_| {});
+        for (key, icon) in [("settings.filter.exclude", "⛔"), ("settings.filter.favorite", "★")] {
+            let t = crate::i18n_ui::UI_TEXTS.iter().find(|t| t.0 == key).unwrap();
+            for text in [t.1, t.2] {
+                let job = colored_icon_text(icon, egui::Color32::WHITE, text, egui::Color32::WHITE);
+                let (w, col) = ctx.fonts(|f| (f.layout_job(job).size().x, icon_heading_width(f, icon, text, 60.0)));
+                assert!(col >= w + 8.0 && col >= 60.0, "{text}: {w} in {col}");
+            }
+        }
+    }
+}
+
 /// Country table of the Node selection strategy page. `cfg.lists` holds the strategy's
 /// countries as `{cc}` entries while this runs (the caller swaps the real lists out);
 /// `route_locked` makes the entry / middle / exit columns read-only (a template scope
@@ -4775,7 +5271,7 @@ pub(crate) fn render_country_table(
     fluent_card(ui, palette, |ui| {
         // Selected countries per position, with the table's own icons and colours. An
         // empty position list means no limit, i.e. every country.
-        ui.horizontal_wrapped(|ui| {
+        crate::reflow::wrapped(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let tc = palette.text_primary;
             let all = stats.len();
@@ -4785,9 +5281,6 @@ pub(crate) fn render_country_table(
                 } else {
                     crate::trf!("strategy.countries.sum_n", n = n)
                 }
-            };
-            let sep = |ui: &mut Ui| {
-                ui.label(RichText::new("·").size(13.0).color(palette.text_secondary));
             };
             ui.label(RichText::new(crate::i18n::tr("strategy.countries.sum_selected")).size(13.0).color(tc));
             let items: [(&str, egui::Color32, &str, String); 6] = [
@@ -4799,10 +5292,8 @@ pub(crate) fn render_country_table(
                 ("★", egui::Color32::from_rgb(245, 189, 25), crate::i18n::tr("strategy.countries.sum_favorite"), crate::trf!("strategy.countries.sum_n", n = cfg.filter.favorite_countries.len())),
             ];
             for (i, (icon, col, name, val)) in items.into_iter().enumerate() {
-                if i > 0 {
-                    sep(ui);
-                }
-                ui.label(colored_icon_text(icon, col, &format!("{name} {val}"), tc));
+                let sep = if i > 0 { crate::widgets::RowSep::Dot(palette.text_secondary) } else { crate::widgets::RowSep::None };
+                crate::widgets::row_texts(ui, sep, vec![colored_icon_text(icon, col, &format!("{name} {val}"), tc).into()]);
             }
             // What the table's columns do.
             let note = if route_locked {
@@ -4815,7 +5306,7 @@ pub(crate) fn render_country_table(
             let (mark, mark_resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
             crate::widgets::paint_help_mark(ui.painter(), mark.center(), mark_resp.hovered());
             crate::widgets::pinned_hint(ui.ctx(), mark_resp.id, mark, &hint);
-            mark_resp.on_hover_text(hint);
+            mark_resp.outer_tip(hint);
         });
         if !cfg.lists.middle_nodes.is_empty() {
             ui.label(
@@ -4827,9 +5318,9 @@ pub(crate) fn render_country_table(
         ui.add_space(4.0);
         fluent_card_divider(ui, palette);
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        crate::reflow::wrapped(ui, |ui| {
             ui.spacing_mut().interact_size.y = 28.0;
-            // Alliance / continent filter (same groups as the relay list), then search.
+            // Alliance / continent filter (same groups as the relay list).
             {
                 let grp_id = Id::new("flt_country_group");
                 let mut grp = ui.ctx().data(|d| d.get_temp::<String>(grp_id)).unwrap_or_else(|| "ALL".to_string());
@@ -4901,7 +5392,12 @@ pub(crate) fn render_country_table(
             );
             let clr_w = (clr_galley.size().x + 34.0).max(88.0);
             // "Clear countries" and "…" sit at the right end of the row.
-            let pad = (ui.available_width() - clr_w - 28.0 - 2.0 * ui.spacing().item_spacing.x).max(8.0);
+            // (on a line of their own when a narrow card has no room left).
+            let need = clr_w + 28.0 + 2.0 * ui.spacing().item_spacing.x;
+            if ui.available_size_before_wrap().x < need + 8.0 {
+                ui.end_row();
+            }
+            let pad = (ui.available_size_before_wrap().x - need).max(0.0);
             ui.add_space(pad);
             let (clr_rect, clr_resp) = ui.allocate_exact_size(egui::vec2(clr_w, 28.0), egui::Sense::click());
             if clr_resp.clicked() {
@@ -5056,81 +5552,85 @@ pub(crate) fn render_country_table(
         ui.add_space(6.0);
         // Template save / load / delete bar (custom countries only)
         if !route_locked {
-        ui.horizontal_wrapped(|ui| {
-            row_label(ui, palette, t.lbl_tpl_mgmt);
-            ui.add(
-                egui::TextEdit::singleline(template_name_draft)
-                    .hint_text(t.hint_tpl_name)
-                    .desired_width(130.0),
-            );
-            if fluent_flat_text_button(
-                ui,
-                palette,
-                Id::new("flt_tpl_save_btn"),
-                Some("💾"),
-                t.btn_save_tpl,
-            )
-            .clicked()
-            {
-                let name = template_name_draft.trim().to_string();
-                if !name.is_empty() {
-                    let tpl = FilterTemplate::from_lists(&name, &cfg.lists);
-                    if let Some(pos) = template_store.templates.iter().position(|t| t.name == name) {
-                        template_store.templates[pos] = tpl;
-                        *selected_template_idx = pos;
-                    } else {
-                        template_store.templates.push(tpl);
-                        *selected_template_idx = template_store.templates.len() - 1;
+        crate::reflow::wrapped(ui, |ui| {
+            crate::widgets::row_group(ui, Id::new("tpl_save_grp"), |ui| {
+                row_label(ui, palette, t.lbl_tpl_mgmt);
+                ui.add(
+                    egui::TextEdit::singleline(template_name_draft)
+                        .hint_text(t.hint_tpl_name)
+                        .desired_width(130.0),
+                );
+                if fluent_flat_text_button(
+                    ui,
+                    palette,
+                    Id::new("flt_tpl_save_btn"),
+                    Some("💾"),
+                    t.btn_save_tpl,
+                )
+                .clicked()
+                {
+                    let name = template_name_draft.trim().to_string();
+                    if !name.is_empty() {
+                        let tpl = FilterTemplate::from_lists(&name, &cfg.lists);
+                        if let Some(pos) = template_store.templates.iter().position(|t| t.name == name) {
+                            template_store.templates[pos] = tpl;
+                            *selected_template_idx = pos;
+                        } else {
+                            template_store.templates.push(tpl);
+                            *selected_template_idx = template_store.templates.len() - 1;
+                        }
+                        save_templates(ui.ctx(), template_store, templates_path);
                     }
-                    let _ = template_store.save_atomic(templates_path);
                 }
-            }
+            });
             let has_tpls = !template_store.templates.is_empty();
-            ui.add_enabled_ui(has_tpls, |ui| {
-                if has_tpls && *selected_template_idx >= template_store.templates.len() {
-                    *selected_template_idx = 0;
-                }
-                let t_opts: Vec<(usize, String)> = if has_tpls {
-                    template_store
-                        .templates
-                        .iter()
-                        .enumerate()
-                        .map(|(i, t)| (i, t.name.clone()))
-                        .collect()
-                } else {
-                    vec![(0, crate::i18n::tr("settings.filter.no_templates").to_string())]
-                };
-                let t_refs: Vec<(usize, &str)> = t_opts.iter().map(|(i, s)| (*i, s.as_str())).collect();
-                fluent_dropdown(ui, palette, Id::new("tpl_sel"), selected_template_idx, &t_refs, 140.0);
-                if fluent_flat_text_button(
-                    ui,
-                    palette,
-                    Id::new("flt_tpl_load_btn"),
-                    Some("📂"),
-                    crate::i18n::tr("settings.filter.load_template"),
-                )
-                .clicked()
-                    && has_tpls
-                {
-                    if let Some(tpl) = template_store.templates.get(*selected_template_idx) {
-                        tpl.apply_to(&mut cfg.lists);
+            crate::widgets::row_group(ui, Id::new("tpl_use_grp"), |ui| {
+                ui.add_enabled_ui(has_tpls, |ui| {
+                    if has_tpls && *selected_template_idx >= template_store.templates.len() {
+                        *selected_template_idx = 0;
                     }
-                }
-                if fluent_flat_text_button(
-                    ui,
-                    palette,
-                    Id::new("flt_tpl_del_btn"),
-                    Some("🗑"),
-                    crate::i18n::tr("settings.filter.delete_template"),
-                )
-                .clicked()
-                    && has_tpls
-                    && *selected_template_idx < template_store.templates.len()
-                {
-                    template_store.templates.remove(*selected_template_idx);
-                    *selected_template_idx = 0;
-                    let _ = template_store.save_atomic(templates_path);
-                }
+                    let t_opts: Vec<(usize, String)> = if has_tpls {
+                        template_store
+                            .templates
+                            .iter()
+                            .enumerate()
+                            .map(|(i, t)| (i, t.name.clone()))
+                            .collect()
+                    } else {
+                        vec![(0, crate::i18n::tr("settings.filter.no_templates").to_string())]
+                    };
+                    let t_refs: Vec<(usize, &str)> = t_opts.iter().map(|(i, s)| (*i, s.as_str())).collect();
+                    fluent_dropdown(ui, palette, Id::new("tpl_sel"), selected_template_idx, &t_refs, 140.0);
+                    if fluent_flat_text_button(
+                        ui,
+                        palette,
+                        Id::new("flt_tpl_load_btn"),
+                        Some("📂"),
+                        crate::i18n::tr("settings.filter.load_template"),
+                    )
+                    .clicked()
+                        && has_tpls
+                    {
+                        if let Some(tpl) = template_store.templates.get(*selected_template_idx) {
+                            tpl.apply_to(&mut cfg.lists);
+                        }
+                    }
+                    if fluent_flat_text_button(
+                        ui,
+                        palette,
+                        Id::new("flt_tpl_del_btn"),
+                        Some("🗑"),
+                        crate::i18n::tr("settings.filter.delete_template"),
+                    )
+                    .clicked()
+                        && has_tpls
+                        && *selected_template_idx < template_store.templates.len()
+                    {
+                        template_store.templates.remove(*selected_template_idx);
+                        *selected_template_idx = 0;
+                        save_templates(ui.ctx(), template_store, templates_path);
+                    }
+                });
             });
         });
         }
@@ -5307,16 +5807,19 @@ pub(crate) fn render_country_table(
         let cw: HashMap<&str, &tcp_core::ranking::RankRow> = rk.by_country.iter().map(|r| (r.key.as_str(), r)).collect();
         let max_cw = rk.by_country.first().map_or(1.0, |r| r.weight).max(1e-9);
         let n_cols = 9 + if show_roles { 3 } else { 0 } + usize::from(show_exclude_exit) + if show_w { 4 } else { 0 };
-        // The "exclude as exit only" header is long (and longer in some languages):
-        // its column is never narrower than the header text.
-        let ex_exit_w = {
-            let job = colored_icon_text("⛔", palette.status_warn, crate::i18n::tr("strategy.countries.exclude_exit"), palette.text_primary);
-            ui.fonts(|f| f.layout_job(job).size().x) + 18.0
-        }
-        .max(84.0);
+        // The exclude and favorite headers are longer in some languages: their columns are
+        // never narrower than the header text.
+        let (ex_w, ex_exit_w, fav_w) = ui.fonts(|f| {
+            (
+                icon_heading_width(f, "⛔", crate::i18n::tr("settings.filter.exclude"), 60.0),
+                icon_heading_width(f, "⛔", crate::i18n::tr("strategy.countries.exclude_exit"), 84.0),
+                icon_heading_width(f, "★", crate::i18n::tr("settings.filter.favorite"), 60.0),
+            )
+        });
         let fixed = 374.0
             + if show_roles { 180.0 } else { 0.0 }
-            + 120.0
+            + ex_w
+            + fav_w
             + if show_exclude_exit { ex_exit_w } else { 0.0 }
             + if show_w { 300.0 } else { 0.0 };
         let gaps = (n_cols - 1) as f32 * ui.spacing().item_spacing.x;
@@ -5358,11 +5861,11 @@ pub(crate) fn render_country_table(
         if show_roles {
             tb = tb.column(col(60.0)).column(col(60.0)).column(col(60.0));
         }
-        tb = tb.column(col(60.0));
+        tb = tb.column(Column::initial(ex_w).at_least(ex_w).clip(true));
         if show_exclude_exit {
             tb = tb.column(Column::initial(ex_exit_w).at_least(ex_exit_w).clip(true));
         }
-        tb = tb.column(col(60.0)).column(Column::initial(rem_w).at_least(4.0).clip(true).resizable(false));
+        tb = tb.column(Column::initial(fav_w).at_least(fav_w).clip(true)).column(Column::initial(rem_w).at_least(4.0).clip(true).resizable(false));
         if let Some(idx) = scroll_flt_row {
             let target_y = ((idx as f32 + 0.5) * row_pitch - max_h * 0.5).max(0.0);
             tb = tb.vertical_scroll_offset(target_y);
@@ -5820,18 +6323,27 @@ fn render_server_live(ui: &mut Ui, palette: &FluentPalette, live: &crate::live_s
 }
 
 /// Warning about running a server in the Tor instance that is also the personal proxy.
+const SERVER_MODES: [ServerMode; 3] = [ServerMode::Relay, ServerMode::Exit, ServerMode::Bridge];
+
+/// Place of a server type in its switch.
+fn server_mode_order(mode: ServerMode) -> usize {
+    SERVER_MODES.iter().position(|m| *m == mode).unwrap_or(0)
+}
+
+/// Content for some server types only: when the type changes, it leaves or comes in by
+/// itself while what all types share stays. `order` is the place of the type, the same
+/// one for types with the same content.
+fn server_mode_part(ui: &mut Ui, id: &str, order: usize, add: impl FnOnce(&mut Ui)) {
+    let slide = crate::list_anim::SwitchSlide::begin(ui, Id::new(id), order as i32);
+    add(ui);
+    slide.end(ui);
+}
+
 fn server_shared_use_warning(ui: &mut Ui, palette: &FluentPalette, mode: ServerMode) {
-    let mut text = crate::i18n::tr("settings.server.shared_warn_body").to_string();
-    if mode != ServerMode::Bridge {
-        text.push('\n');
-        text.push_str(crate::i18n::tr("settings.server.shared_warn_public"));
-    }
-    if mode == ServerMode::Exit {
-        text.push('\n');
-        text.push_str(crate::i18n::tr("settings.server.shared_warn_exit"));
-    }
-    text.push('\n');
-    text.push_str(crate::i18n::tr("settings.server.shared_warn_advice"));
+    let line = |ui: &mut Ui, key: &'static str| {
+        ui.add(egui::Label::new(RichText::new(crate::i18n::tr(key)).size(12.0).color(palette.text_secondary)).wrap());
+    };
+    let order = server_mode_order(mode);
     egui::Frame::NONE
         .fill(palette.status_warn.gamma_multiply(0.12))
         .stroke(egui::Stroke::new(1.0_f32, palette.status_warn.gamma_multiply(0.45)))
@@ -5848,7 +6360,20 @@ fn server_shared_use_warning(ui: &mut Ui, palette: &FluentPalette, mode: ServerM
                             .strong()
                             .color(palette.text_primary),
                     );
-                    ui.add(egui::Label::new(RichText::new(text).size(12.0).color(palette.text_secondary)).wrap());
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    line(ui, "settings.server.shared_warn_body");
+                    let public = mode != ServerMode::Bridge;
+                    server_mode_part(ui, "srv_warn_public", if public { 0 } else { order }, |ui| {
+                        if public {
+                            line(ui, "settings.server.shared_warn_public");
+                        }
+                    });
+                    server_mode_part(ui, "srv_warn_exit", order, |ui| {
+                        if mode == ServerMode::Exit {
+                            line(ui, "settings.server.shared_warn_exit");
+                        }
+                    });
+                    line(ui, "settings.server.shared_warn_advice");
                 });
             });
         });
@@ -5877,18 +6402,23 @@ fn render_server(
         }
         let prev_mode = cfg.server.mode;
         let mut enabled = cfg.server.mode != ServerMode::None;
-        ui.horizontal(|ui| {
-            row_label(ui, palette, t.lbl_work_mode);
-            let modes = [
-                (ServerMode::Relay, t.srv_relay),
-                (ServerMode::Exit, t.srv_exit),
-                (ServerMode::Bridge, t.srv_bridge),
-            ];
-            fluent_dropdown(ui, palette, Id::new("srv_mode"), &mut cfg.server.preferred_mode, &modes, 180.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(12.0);
-                fluent_toggle(ui, palette, &mut enabled, "");
+        crate::reflow::wrapped(ui, |ui| {
+            crate::widgets::row_group(ui, Id::new("srv_mode_grp"), |ui| {
+                row_label(ui, palette, t.lbl_work_mode);
+                let mut idx = server_mode_order(cfg.server.preferred_mode);
+                if crate::widgets::fluent_segmented(ui, palette, Id::new("srv_mode_seg"), &mut idx, &[t.srv_relay, t.srv_exit, t.srv_bridge]) {
+                    cfg.server.preferred_mode = SERVER_MODES[idx];
+                    action = Some(SettingsAction::SaveConfig);
+                }
+            });
+            // The switch at the right end of its line.
+            let grp = Id::new("srv_enable_grp");
+            let w = ui.ctx().data(|d| d.get_temp::<egui::Vec2>(grp)).map_or(100.0, |s| s.x) + 12.0;
+            crate::widgets::wrap_before(ui, w);
+            ui.add_space((ui.available_size_before_wrap().x - w).max(0.0));
+            crate::widgets::row_group(ui, grp, |ui| {
                 ui.label(RichText::new(crate::i18n::tr("settings.server.enable")).color(palette.text_primary));
+                fluent_toggle(ui, palette, &mut enabled, "");
             });
         });
         cfg.server.mode = if enabled { cfg.server.preferred_mode } else { ServerMode::None };
@@ -5908,6 +6438,8 @@ fn render_server(
         // switch is off, so they can be prepared before turning the server on.
         let is_bridge = cfg.server.preferred_mode == ServerMode::Bridge;
         let is_exit = cfg.server.preferred_mode == ServerMode::Exit;
+        let mode_order = server_mode_order(cfg.server.preferred_mode);
+        let bridge_order = if is_bridge { mode_order } else { 0 };
         if is_bridge {
             cfg.server.dir_cache = true;
         }
@@ -6189,25 +6721,29 @@ fn render_server(
         ui.add_space(4.0);
         fluent_card_divider(ui, palette);
         ui.add_space(4.0);
+        server_mode_part(ui, "srv_part_family", bridge_order, |ui| {
         if is_bridge {
-            ui.horizontal_wrapped(|ui| {
-                row_label(ui, palette, t.lbl_br_dist);
-                let dists = [
-                    ("any".to_string(), t.dist_any),
-                    ("https".to_string(), "HTTPS"),
-                    ("email".to_string(), t.dist_email),
-                    ("moat".to_string(), "Moat"),
-                    ("settings".to_string(), t.dist_settings),
-                    ("none".to_string(), t.dist_none),
-                ];
-                fluent_dropdown(ui, palette, Id::new("br_dist"), &mut cfg.server.bridge_distribution, &dists, 175.0);
+            crate::reflow::wrapped(ui, |ui| {
+                crate::widgets::row_group(ui, Id::new("br_dist_grp"), |ui| {
+                    row_label(ui, palette, t.lbl_br_dist);
+                    let dists = [
+                        ("any".to_string(), t.dist_any),
+                        ("https".to_string(), "HTTPS"),
+                        ("email".to_string(), t.dist_email),
+                        ("settings".to_string(), t.dist_settings),
+                        ("none".to_string(), t.dist_none),
+                    ];
+                    fluent_dropdown(ui, palette, Id::new("br_dist"), &mut cfg.server.bridge_distribution, &dists, 175.0);
+                });
                 ui.add_space(16.0);
-                row_label(ui, palette, crate::i18n::tr("settings.server.bridge_type"));
-                let br_pts = [
-                    ("none".to_string(), crate::i18n::tr("settings.server.plain_vanilla")),
-                    ("obfs4".to_string(), "obfs4"),
-                ];
-                fluent_dropdown(ui, palette, Id::new("srv_br_pt_dd"), &mut cfg.server.bridge_transport, &br_pts, 145.0);
+                crate::widgets::row_group(ui, Id::new("srv_br_pt_grp"), |ui| {
+                    row_label(ui, palette, crate::i18n::tr("settings.server.bridge_type"));
+                    let br_pts = [
+                        ("none".to_string(), crate::i18n::tr("settings.server.plain_vanilla")),
+                        ("obfs4".to_string(), "obfs4"),
+                    ];
+                    fluent_dropdown(ui, palette, Id::new("srv_br_pt_dd"), &mut cfg.server.bridge_transport, &br_pts, 145.0);
+                });
             });
         }
         if !is_bridge {
@@ -6218,27 +6754,32 @@ fn render_server(
                 .filter(|s| !s.trim().is_empty())
                 .count();
             let family_lbl = crate::trf!("settings.server.total", a0 = t.lbl_my_family, a1 = family_count);
-            ui.horizontal(|ui| {
-                ui.add_space(4.0);
-                ui.vertical(|ui| {
-                    win11_csv_list_row(ui, palette, t, Id::new("srv_family"), &family_lbl, &mut cfg.server.my_family, "$FINGERPRINT");
-                });
+            ui.vertical(|ui| {
+                win11_csv_list_row(ui, palette, t, Id::new("srv_family"), &family_lbl, &mut cfg.server.my_family, "$FINGERPRINT");
             })
             .response
             .help(crate::i18n::tr("settings.server.my_family_hint"));
             // This relay's own fingerprint (DataDirectory\fingerprint), to put into the
             // MyFamily of your other relays.
             let own_fp = local_relay_fingerprint(ui.ctx(), tor_data_dir);
-            ui.horizontal_wrapped(|ui| {
+            crate::reflow::wrapped_controls(ui, |ui| {
                 ui.add_space(4.0);
-                ui.label(RichText::new(crate::i18n::tr("settings.server.own_fingerprint")).size(12.5).color(palette.text_secondary));
+                let own_label = RichText::new(crate::i18n::tr("settings.server.own_fingerprint")).size(12.5).color(palette.text_secondary);
                 match &own_fp {
                     Some(fp) => {
-                        ui.label(RichText::new(format!("${fp}")).monospace().size(12.0));
+                        let listed = cfg.server.my_family.to_ascii_uppercase().contains(&fp.to_ascii_uppercase());
+                        // As much of it as leaves the buttons on the same line.
+                        let mut used = 4.0 + crate::widgets::text_width(ui, crate::i18n::tr("settings.server.own_fingerprint"), 12.5);
+                        used += crate::widgets::flat_button_width(ui, Some("📋"), crate::i18n::tr("settings.server.copy"));
+                        if !listed {
+                            used += crate::widgets::flat_button_width(ui, Some("+"), crate::i18n::tr("settings.server.add_to_my_family"));
+                        }
+                        let space = ui.max_rect().width() - used - 5.0 * ui.spacing().item_spacing.x;
+                        let (fp_job, _) = crate::ident::fitted(ui, palette, &format!("${fp}"), egui::FontId::monospace(12.0), palette.text_primary, space);
+                        crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![own_label.into(), fp_job.into()]);
                         if fluent_flat_text_button(ui, palette, Id::new("srv_copy_own_fp"), Some("📋"), crate::i18n::tr("settings.server.copy")).clicked() {
                             ui.ctx().copy_text(format!("${fp}"));
                         }
-                        let listed = cfg.server.my_family.to_ascii_uppercase().contains(&fp.to_ascii_uppercase());
                         if !listed
                             && fluent_flat_text_button(ui, palette, Id::new("srv_add_own_fp"), Some("+"), crate::i18n::tr("settings.server.add_to_my_family")).clicked()
                         {
@@ -6255,11 +6796,10 @@ fn render_server(
                         }
                     }
                     None => {
-                        ui.label(
-                            RichText::new(crate::i18n::tr("settings.server.own_fingerprint_missing"))
-                                .size(12.0)
-                                .color(palette.text_secondary),
-                        );
+                        let missing = RichText::new(crate::i18n::tr("settings.server.own_fingerprint_missing"))
+                            .size(12.0)
+                            .color(palette.text_secondary);
+                        crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![own_label.into(), missing.into()]);
                     }
                 }
             });
@@ -6267,9 +6807,11 @@ fn render_server(
         if bridge_has_transport {
             win11_text_setting_row(ui, palette, t, Id::new("srv_pt_opts"), t.lbl_srv_pt_opts, &mut cfg.server.server_transport_options, "obfs4 key=value", false);
         }
+        });
         fluent_setting_toggle_row(ui, palette, &mut cfg.server.publish_server_descriptor, t.tog_pub_desc);
         fluent_setting_toggle_row(ui, palette, &mut cfg.server.hs_dir_stats, crate::i18n::tr("settings.server.collect_statistics_about_your_role_as"));
         fluent_setting_toggle_row(ui, palette, &mut cfg.server.dir_req_stats, crate::i18n::tr("settings.server.collect_directory_request_statistics"));
+        server_mode_part(ui, "srv_part_dir_cache", bridge_order, |ui| {
         if !is_bridge {
             fluent_setting_toggle_row(ui, palette, &mut cfg.server.dir_cache, t.tog_dir_cache);
             if !cfg.server.dir_cache {
@@ -6280,34 +6822,45 @@ fn render_server(
                 );
             }
         }
+        });
         fluent_setting_toggle_row(ui, palette, &mut cfg.server.assume_reachable, t.tog_assume_reach);
         fluent_setting_toggle_row(ui, palette, &mut cfg.server.listen_ipv6, t.tog_listen_v6);
+        server_mode_part(ui, "srv_part_exit", mode_order, |ui| {
         if is_exit && cfg.server.listen_ipv6 {
             fluent_setting_toggle_row(ui, palette, &mut cfg.server.ipv6_exit, t.tog_v6_exit);
         }
         if is_exit {
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
+            crate::reflow::wrapped(ui, |ui| {
                 row_label_hint(
                     ui,
                     palette,
                     crate::i18n::tr("settings.server.exit_policy"),
                     crate::i18n::tr("settings.server.which_destinations_tor_users_may_reach"),
                 );
-                let ep_modes = [
-                    (ExitPolicyMode::Default, crate::i18n::tr("settings.server.default")),
-                    (ExitPolicyMode::Reduced, crate::i18n::tr("settings.server.reduced_recommended")),
-                    (ExitPolicyMode::Custom, crate::i18n::tr("settings.server.custom")),
+                const EP_MODES: [ExitPolicyMode; 3] = [ExitPolicyMode::Default, ExitPolicyMode::Reduced, ExitPolicyMode::Custom];
+                let labels = [
+                    crate::i18n::tr("settings.server.default"),
+                    crate::i18n::tr("settings.server.reduced_recommended"),
+                    crate::i18n::tr("settings.server.custom"),
                 ];
-                fluent_dropdown(ui, palette, Id::new("srv_exit_policy_mode_dd"), &mut cfg.server.exit_policy_mode, &ep_modes, 150.0);
+                let mut idx = EP_MODES.iter().position(|m| *m == cfg.server.exit_policy_mode).unwrap_or(0);
+                if crate::widgets::fluent_segmented(ui, palette, Id::new("srv_exit_policy_mode_seg"), &mut idx, &labels) {
+                    cfg.server.exit_policy_mode = EP_MODES[idx];
+                    action = Some(SettingsAction::SaveConfig);
+                }
             });
             cfg.server.reduced_exit_policy = cfg.server.exit_policy_mode == ExitPolicyMode::Reduced;
-            if cfg.server.exit_policy_mode == ExitPolicyMode::Custom {
+            let custom = cfg.server.exit_policy_mode == ExitPolicyMode::Custom;
+            let slide = crate::list_anim::SwitchSlide::begin(ui, Id::new("srv_exit_policy_slide"), i32::from(custom));
+            if custom {
                 win11_csv_list_row(ui, palette, t, Id::new("srv_exit_pol"), t.lbl_custom_exit_pol, &mut cfg.server.custom_exit_policy, "accept *:443");
             }
+            slide.end(ui);
         }
+        });
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        crate::reflow::wrapped_controls(ui, |ui| {
             ui.add_space(4.0);
             ui.label(RichText::new(t.tog_upnp).size(13.5).color(palette.text_primary));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -6358,15 +6911,12 @@ fn render_server(
             DosDefenseType::CloseCircuit => t.dos_close_circ,
         };
         ui.horizontal(|ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Rate:").color(palette.text_primary));
-                ui.label(RichText::new(cfg.server.dos_begin_dir_rate.to_string()).color(palette.text_secondary));
+            crate::reflow::wrapped(ui, |ui| {
+                crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![RichText::new("Rate:").color(palette.text_primary).into(), RichText::new(cfg.server.dos_begin_dir_rate.to_string()).color(palette.text_secondary).into()]);
                 ui.add_space(14.0);
-                ui.label(RichText::new("Burst:").color(palette.text_primary));
-                ui.label(RichText::new(cfg.server.dos_begin_dir_burst.to_string()).color(palette.text_secondary));
+                crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![RichText::new("Burst:").color(palette.text_primary).into(), RichText::new(cfg.server.dos_begin_dir_burst.to_string()).color(palette.text_secondary).into()]);
                 ui.add_space(14.0);
-                ui.label(RichText::new("DefenseType:").color(palette.text_primary));
-                ui.label(RichText::new(dt_label).color(palette.text_secondary));
+                crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![RichText::new("DefenseType:").color(palette.text_primary).into(), RichText::new(dt_label).color(palette.text_secondary).into()]);
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if fluent_right_flat_button(
@@ -6503,7 +7053,7 @@ fn render_server(
 
             if let Some(rep) = server_check_report {
                 if rep.local_ip.is_some() || rep.public_ip.is_some() {
-                    ui.horizontal_wrapped(|ui| {
+                    crate::reflow::wrapped(ui, |ui| {
                         ui.label(
                             RichText::new(crate::trf!("settings.server.addresses_local_ip_public_ip", a0 = rep.local_ip.as_deref().unwrap_or(crate::i18n::tr("settings.server.unknown")), a1 = rep.public_ip.as_deref().unwrap_or(crate::i18n::tr("settings.server.unknown"))))
                             .size(12.0)
@@ -6523,7 +7073,7 @@ fn render_server(
                         ServerCheckLevel::Warn => ("⚠", palette.status_warn),
                         ServerCheckLevel::Error => ("❌", palette.status_err),
                     };
-                    ui.horizontal_wrapped(|ui| {
+                    crate::reflow::wrapped(ui, |ui| {
                         ui.label(RichText::new(icon).color(col).strong());
                         ui.label(RichText::new(&item.title).strong().size(13.0).color(palette.text_primary));
                         ui.label(RichText::new(&item.summary).size(12.5).color(col));
@@ -6640,7 +7190,7 @@ fn render_ephemeral_card(
         });
         let (mark_rect, mark_resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
         crate::widgets::paint_help_mark(ui.painter(), mark_rect.center(), mark_resp.hovered());
-        mark_resp.on_hover_text(crate::i18n::tr("eph.intro"));
+        mark_resp.outer_tip(crate::i18n::tr("eph.intro"));
         if !tor_running {
             ui.label(RichText::new(crate::i18n::tr("eph.need_tor")).size(12.0).color(palette.text_secondary));
         }
@@ -6678,23 +7228,20 @@ fn render_ephemeral_card(
             ui.add_space(4.0);
             fluent_card_divider(ui, palette);
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(crate::i18n::tr("hs.auth.k_access")).size(12.5).color(palette.text_secondary));
+            crate::reflow::wrapped(ui, |ui| {
+                let access = RichText::new(crate::i18n::tr("hs.auth.k_access")).size(12.5).color(palette.text_secondary);
                 let (txt, col) = if svc.client_auth > 0 {
                     (crate::trf!("eph.auth_n", n = svc.client_auth), palette.status_ok)
                 } else {
                     (crate::i18n::tr("hs.auth.badge_open").to_string(), palette.status_warn)
                 };
-                ui.label(RichText::new(txt).size(12.5).strong().color(col));
-                ui.label(RichText::new(format!("· {owner}")).size(12.5).color(palette.text_secondary));
+                crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![access.into(), RichText::new(txt).size(12.5).strong().color(col).into()]);
+                crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![RichText::new(format!("· {owner}")).size(12.5).color(palette.text_secondary).into()]);
             });
             let ports: Vec<String> = svc.ports.iter().map(|p| format!("{} → 127.0.0.1:{}", p.virt, p.target)).collect();
-            ui.add(
-                egui::Label::new(
-                    RichText::new(format!("{}  ({})", svc.onion_address(), ports.join(", "))).monospace().size(11.5).color(palette.text_secondary),
-                )
-                .wrap(),
-            );
+            let line = format!("{}  ({})", svc.onion_address(), ports.join(", "));
+            let (job, _) = crate::ident::fitted(ui, palette, &line, egui::FontId::monospace(11.5), palette.text_secondary, ui.available_width());
+            ui.add(egui::Label::new(job).wrap());
         });
         ui.add_space(8.0);
     }
@@ -7162,6 +7709,7 @@ fn render_hidden_services(
                 ui.add(egui::Label::new(RichText::new(crate::i18n::tr("hs.new.name_note")).size(11.5).color(palette.text_secondary)).wrap());
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     let w = (ui.available_width() - 12.0) / 2.0;
                     ui.vertical(|ui| {
                         ui.set_width(w);
@@ -7502,20 +8050,16 @@ fn render_hidden_services(
                                 egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
                                     ui.set_max_width(core_left_w);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new(crate::i18n::tr("settings.hidden_services.service_name")).color(palette.text_primary));
-                                        ui.label(RichText::new(&hs.name).color(palette.text_secondary));
+                                    crate::reflow::wrapped(ui, |ui| {
+                                        crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![RichText::new(crate::i18n::tr("settings.hidden_services.service_name")).color(palette.text_primary).into(), RichText::new(&hs.name).color(palette.text_secondary).into()]);
                                         ui.add_space(12.0);
-                                        ui.label(RichText::new(crate::i18n::tr("settings.hidden_services.introduction_points")).color(palette.text_primary));
-                                        ui.label(RichText::new(hs.num_intro_points.to_string()).color(palette.text_secondary));
+                                        crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![RichText::new(crate::i18n::tr("settings.hidden_services.introduction_points")).color(palette.text_primary).into(), RichText::new(hs.num_intro_points.to_string()).color(palette.text_secondary).into()]);
                                         ui.add_space(12.0);
-                                        ui.label(RichText::new(crate::i18n::tr("settings.hidden_services.max_streams")).color(palette.text_primary));
-                                        ui.label(RichText::new(hs.max_streams.to_string()).color(palette.text_secondary));
+                                        crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![RichText::new(crate::i18n::tr("settings.hidden_services.max_streams")).color(palette.text_primary).into(), RichText::new(hs.max_streams.to_string()).color(palette.text_secondary).into()]);
                                     });
                                     ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new(crate::i18n::tr("settings.hidden_services.port_forwarding")).color(palette.text_primary));
-                                        ui.label(RichText::new(&ports_summary).color(palette.text_secondary));
+                                    crate::reflow::wrapped(ui, |ui| {
+                                        crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![RichText::new(crate::i18n::tr("settings.hidden_services.port_forwarding")).color(palette.text_primary).into(), RichText::new(&ports_summary).color(palette.text_secondary).into()]);
                                     });
                                 },
                             );
@@ -7879,7 +8423,6 @@ fn render_hidden_services(
                 hs.ports.join(", ")
             };
             let domain_summary = match &onion_addr {
-                Some(addr) if addr.len() > 22 => format!("{}…{} ({ports_str})", &addr[..12], ".onion"),
                 Some(addr) => format!("{addr} ({ports_str})"),
                 None => crate::trf!("settings.hidden_services.not_generated_yet_created_after_tor", ports_str = ports_str),
             };
@@ -7910,32 +8453,32 @@ fn render_hidden_services(
                 } else {
                     (crate::i18n::tr("hs.auth.badge_open_long").to_string(), palette.status_warn)
                 };
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(crate::i18n::tr("hs.auth.k_access")).strong().size(12.5).color(palette.text_primary));
-                    egui::Frame::NONE
-                        .fill(col.gamma_multiply(0.18))
-                        .stroke(egui::Stroke::new(1.0_f32, col))
-                        .corner_radius(egui::CornerRadius::same(10))
-                        .inner_margin(egui::Margin::symmetric(8, 2))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(txt).strong().size(12.0).color(col));
-                        });
+                crate::reflow::wrapped(ui, |ui| {
+                    crate::widgets::row_group(ui, Id::new("hs_access_badge"), |ui| {
+                        ui.label(RichText::new(crate::i18n::tr("hs.auth.k_access")).strong().size(12.5).color(palette.text_primary));
+                        egui::Frame::NONE
+                            .fill(col.gamma_multiply(0.18))
+                            .stroke(egui::Stroke::new(1.0_f32, col))
+                            .corner_radius(egui::CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(txt).strong().size(12.0).color(col));
+                            });
+                    });
                 });
                 ui.add_space(4.0);
             }
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(crate::i18n::tr("settings.hidden_services.public_address")).strong().size(12.5).color(palette.text_primary));
-                ui.label(RichText::new(domain_summary).size(12.0).color(palette.text_secondary));
-                ui.separator();
-                ui.label(RichText::new(crate::i18n::tr("settings.hidden_services.descriptor_uploads_failures")).strong().size(12.5).color(palette.text_primary));
-                ui.label(
-                    RichText::new(crate::trf!("settings.hidden_services.text_2", desc_uploaded = desc_uploaded, desc_failed = desc_failed, latest_desc_txt = latest_desc_txt))
+            crate::reflow::wrapped(ui, |ui| {
+                let title_w = crate::widgets::text_width(ui, crate::i18n::tr("settings.hidden_services.public_address"), 12.5);
+                let space = ui.max_rect().width() - title_w - ui.spacing().item_spacing.x - 4.0;
+                let (domain_job, _) = crate::ident::fitted(ui, palette, &domain_summary, egui::FontId::proportional(12.0), palette.text_secondary, space);
+                crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![RichText::new(crate::i18n::tr("settings.hidden_services.public_address")).strong().size(12.5).color(palette.text_primary).into(), domain_job.into()]);
+                crate::widgets::row_texts(ui, crate::widgets::RowSep::Line, vec![RichText::new(crate::i18n::tr("settings.hidden_services.descriptor_uploads_failures")).strong().size(12.5).color(palette.text_primary).into(), RichText::new(crate::trf!("settings.hidden_services.text_2", desc_uploaded = desc_uploaded, desc_failed = desc_failed, latest_desc_txt = latest_desc_txt))
                         .size(12.0)
-                        .color(if desc_failed > 0 { palette.status_warn } else { palette.text_secondary }),
-                );
+                        .color(if desc_failed > 0 { palette.status_warn } else { palette.text_secondary }).into()]);
             });
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
+            crate::reflow::wrapped(ui, |ui| {
                 ui.label(RichText::new(crate::i18n::tr("settings.hidden_services.tor_onion_service_circuits")).strong().size(12.5).color(palette.text_primary));
                 ui.label(
                     RichText::new(crate::trf!("settings.hidden_services.intro_rendezvous_directory_uploads_total", hs_intro_circs = hs_intro_circs, hs_rend_circs = hs_rend_circs, hs_hsdir_circs = hs_hsdir_circs, a0 = format_bytes_short(hs_rx_bytes), a1 = format_bytes_short(hs_tx_bytes)))
@@ -7944,7 +8487,7 @@ fn render_hidden_services(
                 );
             });
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
+            crate::reflow::wrapped(ui, |ui| {
                 ui.label(RichText::new(crate::i18n::tr("settings.hidden_services.metricsport_statistics")).strong().size(12.5).color(palette.text_primary));
                 if let Some(pm) = hs_prom_metrics {
                     let st = onion_key
@@ -8143,30 +8686,34 @@ fn render_recommend_card(
             .color(palette.text_secondary),
         );
         ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
+        crate::reflow::wrapped(ui, |ui| {
             ui.spacing_mut().interact_size.y = 28.0;
-            row_label(ui, palette, crate::i18n::tr("settings.recommend_card.update"));
-            let modes = [
-                (RecommendUpdateMode::Off, crate::i18n::tr("settings.recommend_card.off")),
-                (RecommendUpdateMode::Manual, crate::i18n::tr("settings.recommend_card.manual_only")),
-                (RecommendUpdateMode::Auto, crate::i18n::tr("settings.recommend_card.automatic")),
-            ];
-            if fluent_dropdown(ui, palette, Id::new("recommend_mode_dd"), &mut cfg.scanner.recommend_update, &modes, 170.0) {
-                *action = Some(SettingsAction::SaveConfig);
-            }
-            if cfg.scanner.recommend_update == RecommendUpdateMode::Auto {
-                row_label(ui, palette, crate::i18n::tr("settings.recommend_card.at_most_every"));
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut cfg.scanner.recommend_update_interval_hours)
-                            .range(1..=168)
-                            .suffix(crate::i18n::tr("settings.recommend_card.h")),
-                    )
-                    .on_hover_text(crate::i18n::tr("settings.recommend_card.triggered_when_tor_gets_new_consensus"))
-                    .changed()
-                {
+            crate::widgets::row_group(ui, Id::new("recommend_mode_grp"), |ui| {
+                row_label(ui, palette, crate::i18n::tr("settings.recommend_card.update"));
+                let modes = [
+                    (RecommendUpdateMode::Off, crate::i18n::tr("settings.recommend_card.off")),
+                    (RecommendUpdateMode::Manual, crate::i18n::tr("settings.recommend_card.manual_only")),
+                    (RecommendUpdateMode::Auto, crate::i18n::tr("settings.recommend_card.automatic")),
+                ];
+                if fluent_dropdown(ui, palette, Id::new("recommend_mode_dd"), &mut cfg.scanner.recommend_update, &modes, 170.0) {
                     *action = Some(SettingsAction::SaveConfig);
                 }
+            });
+            if cfg.scanner.recommend_update == RecommendUpdateMode::Auto {
+                crate::widgets::row_group(ui, Id::new("recommend_hours_grp"), |ui| {
+                    row_label(ui, palette, crate::i18n::tr("settings.recommend_card.at_most_every"));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut cfg.scanner.recommend_update_interval_hours)
+                                .range(1..=168)
+                                .suffix(crate::i18n::tr("settings.recommend_card.h")),
+                        )
+                        .on_hover_text(crate::i18n::tr("settings.recommend_card.triggered_when_tor_gets_new_consensus"))
+                        .changed()
+                    {
+                        *action = Some(SettingsAction::SaveConfig);
+                    }
+                });
             }
         });
         let r = &cfg.lists.recommend;
@@ -8188,7 +8735,7 @@ fn render_recommend_card(
             .color(palette.text_secondary),
         );
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
+        crate::reflow::wrapped(ui, |ui| {
             let enabled = cfg.scanner.recommend_update != RecommendUpdateMode::Off;
             if fluent_flat_text_button(
                 ui,
@@ -8202,6 +8749,7 @@ fn render_recommend_card(
             {
                 *action = Some(SettingsAction::RecomputeRecommendations);
             }
+            crate::widgets::wrap_before_flat_button(ui, "⚡", t.btn_run_auto_select);
             ui.add_enabled_ui(enabled, |ui| {
                 if fluent_flat_text_button(
                     ui,
@@ -8221,6 +8769,7 @@ fn render_recommend_card(
                 }
             });
             let has_dismissed = !cfg.lists.recommend.dismissed.is_empty();
+            crate::widgets::wrap_before_flat_button(ui, "↺", crate::i18n::tr("settings.recommend_card.reset_removed_recommendations"));
             ui.add_enabled_ui(has_dismissed, |ui| {
                 if fluent_flat_text_button(
                     ui,
@@ -8239,6 +8788,41 @@ fn render_recommend_card(
     });
 }
 
+/// Source of the built-in fallback directories and their update.
+fn render_fallback_update(ui: &mut Ui, palette: &FluentPalette, cfg: &mut AppConfig, fallback: &FallbackView, tor_running: bool) -> Option<SettingsAction> {
+    let mut action = None;
+    let mut src = crate::i18n::tr(if fallback.cache.is_newer() { "settings.lists.fb_source_online" } else { "settings.moat.source_snapshot" }).to_string();
+    if fallback.cache.fetched_unix > 0 {
+        let dt = fmt_unix_dt(i64::try_from(fallback.cache.fetched_unix).unwrap_or(0));
+        src = format!("{src} · {}", crate::trf!("settings.lists.fb_last_checked", dt = dt));
+    }
+    crate::reflow::wrapped_controls(ui, |ui| {
+        ui.add_space(crate::widgets::ROW_TEXT_INSET);
+        crate::widgets::title_hint(ui, palette, crate::i18n::tr("settings.lists.fb_official_title"), 13.5, false, crate::i18n::tr("settings.lists.fb_official_hint"));
+        ui.label(RichText::new(src).size(12.0).color(palette.text_secondary));
+        let lbl = crate::i18n::tr(if fallback.busy { "settings.moat.updating" } else { "settings.lists.fb_update" });
+        crate::widgets::wrap_before_flat_button(ui, "⟳", lbl);
+        ui.add_enabled_ui(tor_running && !fallback.busy, |ui| {
+            let r = fluent_flat_text_button(ui, palette, Id::new("fb_update_btn"), Some("⟳"), lbl);
+            let r = if tor_running { r } else { r.on_disabled_hover_text(crate::i18n::tr("eph.need_tor")) };
+            if r.clicked() {
+                action = Some(SettingsAction::FallbackUpdate);
+            }
+        });
+        if !fallback.status.is_empty() {
+            let color = if fallback.status_ok { palette.status_ok } else { palette.status_warn };
+            ui.label(RichText::new(&fallback.status).size(12.0).color(color));
+        }
+    });
+    let label = crate::trf!("settings.lists.fb_auto_update", days = tcp_core::fallback_dirs::UPDATE_DAYS);
+    if fluent_setting_toggle_row(ui, palette, &mut cfg.network.fallback_auto_update, &label).changed() {
+        action = Some(SettingsAction::SaveConfig);
+    }
+    ui.add_space(4.0);
+    action
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_lists(
     ui: &mut Ui,
     palette: &FluentPalette,
@@ -8247,6 +8831,8 @@ fn render_lists(
     routers: &[RouterInfo],
     tor_data_dir: &Path,
     onion_draft: &mut OnionAuthDraft,
+    fallback: &FallbackView,
+    tor_running: bool,
 ) -> Option<SettingsAction> {
     let mut action = None;
 
@@ -8437,13 +9023,16 @@ fn render_lists(
             crate::i18n::tr("settings.lists.enter_domain_e_g_example_com"),
         );
         if cfg.lists.use_track_host_exits {
-            ui.horizontal_wrapped(|ui| {
-                row_label(ui, palette, t.lbl_expire_sec);
-                ui.add(egui::DragValue::new(&mut cfg.lists.track_host_exits_expire).range(0..=86400));
+            crate::reflow::wrapped(ui, |ui| {
+                crate::widgets::row_group(ui, Id::new("track_expire_grp"), |ui| {
+                    row_label(ui, palette, t.lbl_expire_sec);
+                    ui.add(egui::DragValue::new(&mut cfg.lists.track_host_exits_expire).range(0..=86400));
+                });
             });
         }
         let fb_subtitle = crate::i18n::tr("settings.lists.use_fallback_directory_mirrors_fallbackdir_when");
         let mut use_fb = cfg.network.use_fallback_dirs;
+        let builtin = fallback.cache.active();
         fluent_setting_expandable_toggle_row(
             ui,
             palette,
@@ -8454,58 +9043,29 @@ fn render_lists(
             false,
             false,
             |ui| {
-                let fb_desc = crate::i18n::tr("settings.lists.feature_when_tor_starts_without_cached");
-                ui.add(
-                    egui::Label::new(RichText::new(fb_desc).size(12.0).color(palette.text_secondary))
-                        .wrap(),
-                );
-                ui.add_space(6.0);
-
                 let active_entries: Vec<&str> = match cfg.network.fallback_dirs_source {
-                    FallbackDirSource::BuiltIn => BUILTIN_FALLBACK_DIRS.to_vec(),
+                    FallbackDirSource::BuiltIn => builtin.lines.iter().map(String::as_str).collect(),
                     FallbackDirSource::Custom => {
                         cfg.network.fallback_dirs.iter().map(String::as_str).collect()
                     }
                 };
                 let total_fb = active_entries.len();
-                let usable_fb = active_entries
-                    .iter()
-                    .filter(|line| {
-                        if is_fallback_dir_excluded(line, cfg) {
-                            return false;
-                        }
-                        if routers.is_empty() {
-                            return true;
-                        }
-                        fallback_dir_fingerprint(line).is_some_and(|fp| {
-                            routers.iter().any(|r| {
-                                r.fingerprint.eq_ignore_ascii_case(fp)
-                                    && r.port_alive != Some(false)
-                            })
-                        })
-                    })
-                    .count();
+                let states = fallback_states(&active_entries, cfg, routers);
+                let usable_fb = states.iter().filter(|s| s.may_be_used()).count();
+                let by_line: std::collections::HashMap<String, FallbackState> =
+                    active_entries.iter().map(|l| l.trim().to_string()).zip(states).collect();
+                ui.ctx().data_mut(|d| d.insert_temp(Id::new(FALLBACK_STATE_ID), std::sync::Arc::new(by_line)));
 
-                ui.horizontal_wrapped(|ui| {
-                    row_label(ui, palette, crate::i18n::tr("settings.lists.source"));
-                    let fb_sources = [
-                        (
-                            FallbackDirSource::BuiltIn,
-                            crate::i18n::tr("settings.lists.built"),
-                        ),
-                        (
-                            FallbackDirSource::Custom,
-                            crate::i18n::tr("settings.lists.custom"),
-                        ),
-                    ];
-                    fluent_dropdown(
-                        ui,
-                        palette,
-                        Id::new("fb_source_dd"),
-                        &mut cfg.network.fallback_dirs_source,
-                        &fb_sources,
-                        120.0,
-                    );
+                crate::reflow::wrapped(ui, |ui| {
+                    crate::widgets::row_group(ui, Id::new("fb_source_grp"), |ui| {
+                        row_label(ui, palette, crate::i18n::tr("settings.lists.source"));
+                        let mut idx = usize::from(cfg.network.fallback_dirs_source == FallbackDirSource::Custom);
+                        let labels = [crate::i18n::tr("settings.lists.built"), crate::i18n::tr("settings.lists.custom")];
+                        if crate::widgets::fluent_segmented(ui, palette, Id::new("fb_source_seg"), &mut idx, &labels) {
+                            cfg.network.fallback_dirs_source = if idx == 0 { FallbackDirSource::BuiltIn } else { FallbackDirSource::Custom };
+                            action = Some(SettingsAction::SaveConfig);
+                        }
+                    });
                     ui.add_space(12.0);
                     fluent_checkbox(
                         ui,
@@ -8514,57 +9074,30 @@ fn render_lists(
                         crate::i18n::tr("settings.lists.exclude_unsuitable"),
                     )
                     .on_hover_text(crate::i18n::tr("settings.lists.skip_entries_matched_by_excludenodes_missing"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let count_txt = crate::trf!("settings.lists.available", usable_fb = usable_fb, total_fb = total_fb);
-                        ui.label(RichText::new(count_txt).size(12.5).color(palette.text_secondary));
-                    });
+                    crate::widgets::trailing_note(ui, palette, crate::trf!("settings.lists.available", usable_fb = usable_fb, total_fb = total_fb));
                 });
                 ui.add_space(6.0);
 
+                // Built-in or custom: as for the bridges, the new list slides in from the
+                // side of the choice.
+                let slide = crate::list_anim::SwitchSlide::begin(
+                    ui,
+                    Id::new("fb_source_slide"),
+                    i32::from(cfg.network.fallback_dirs_source == FallbackDirSource::Custom),
+                );
                 match cfg.network.fallback_dirs_source {
                     FallbackDirSource::BuiltIn => {
-                        let preview = BUILTIN_FALLBACK_DIRS.join("\n");
-                        egui::Frame::NONE
-                            .fill(palette.bg_control)
-                            .stroke(egui::Stroke::new(1.0_f32, palette.border_subtle))
-                            .corner_radius(egui::CornerRadius::same(6))
-                            .inner_margin(egui::Margin::same(8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                egui::ScrollArea::vertical()
-                                    .id_salt("builtin_fb_preview_scroll")
-                                    .max_height(140.0)
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(preview)
-                                                    .monospace()
-                                                    .size(11.5)
-                                                    .color(palette.text_secondary),
-                                            )
-                                            .selectable(true),
-                                        );
-                                    });
-                            });
+                        if let Some(a) = render_fallback_update(ui, palette, cfg, fallback, tor_running) {
+                            action = Some(a);
+                        }
+                        let rows: Vec<FallbackCols> = builtin.lines.iter().filter_map(|l| FallbackCols::parse(l)).collect();
+                        render_fallback_rows(ui, palette, &rows, "builtin_fb_tbl", 160.0, Some(builtin.generated_unix));
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if fluent_flat_text_button(
-                                ui,
-                                palette,
-                                Id::new("fb_copy_to_custom_btn"),
-                                None,
-                                crate::i18n::tr("settings.lists.copy_built_custom_edit"),
-                            )
-                            .clicked()
-                            {
-                                cfg.network.fallback_dirs = BUILTIN_FALLBACK_DIRS
-                                    .iter()
-                                    .map(|s| (*s).to_string())
-                                    .collect();
-                                cfg.network.fallback_dirs_source = FallbackDirSource::Custom;
-                            }
-                        });
+                        if crate::widgets::flat_text_button_line(ui, palette, Id::new("fb_copy_to_custom_btn"), crate::i18n::tr("settings.lists.copy_built_custom_edit")).clicked() {
+                            cfg.network.fallback_dirs = builtin.lines.clone();
+                            cfg.network.fallback_dirs_source = FallbackDirSource::Custom;
+                            action = Some(SettingsAction::SaveConfig);
+                        }
                     }
                     FallbackDirSource::Custom => {
                         if win11_hosts_style_list_row_core(
@@ -8577,31 +9110,23 @@ fn render_lists(
                             None,
                             routers,
                             crate::i18n::tr("settings.lists.fallbackdir_entries_paste_multiple_lines"),
-                            "5.42.82.205 orport=4242 id=31EC3B9A38E197863647E7DBDE90771887C3E259",
+                            "193.105.134.18 orport=9001 id=2EC83D2BE136912E749B5FB7C6A5527E1AC85C57",
                             crate::i18n::tr("settings.lists.please_enter_valid_fallbackdir_line"),
                             false,
                         ) {
                             action = Some(SettingsAction::SaveConfig);
                         }
                         ui.add_space(4.0);
-                        if fluent_flat_text_button(
-                            ui,
-                            palette,
-                            Id::new("fb_load_builtin_btn"),
-                            None,
-                            crate::i18n::tr("settings.lists.load_built_defaults"),
-                        )
-                        .clicked()
-                        {
-                            cfg.network.fallback_dirs = BUILTIN_FALLBACK_DIRS
-                                .iter()
-                                .map(|s| (*s).to_string())
-                                .collect();
+                        if crate::widgets::flat_text_button_line(ui, palette, Id::new("fb_load_builtin_btn"), crate::i18n::tr("settings.lists.load_built_defaults")).clicked() {
+                            cfg.network.fallback_dirs = builtin.lines.clone();
+                            action = Some(SettingsAction::SaveConfig);
                         }
                     }
                 }
+                slide.end(ui);
             },
-        );
+        )
+        .help(crate::i18n::tr("settings.lists.feature_when_tor_starts_without_cached"));
         cfg.network.use_fallback_dirs = use_fb;
     });
 
@@ -8725,16 +9250,7 @@ fn render_lists(
                                                     onion_draft.status.clear();
                                                 }
                                             }, |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(format!("{}.onion", k.onion_id))
-                                                        .monospace()
-                                                        .size(12.5)
-                                                        .color(palette.text_primary),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(format!("{}.onion", k.onion_id));
+                                            crate::ident::label(ui, palette, &format!("{}.onion", k.onion_id), 12.5, palette.text_primary);
                                         });
                                     })
                                     .response;
@@ -8870,7 +9386,8 @@ fn render_pluggable_transports_card(
     t: &Texts,
     cfg: &mut AppConfig,
 ) {
-    let mut del = None;
+    // The list is fixed: bridges of other transports are not accepted, so an added
+    // entry would have nothing to handle. Entries are switched off, not removed.
     fluent_card(ui, palette, |ui| {
         let open = crate::widgets::fold_card_header(
             ui,
@@ -8887,17 +9404,9 @@ fn render_pluggable_transports_card(
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.add_space(crate::widgets::ROW_TEXT_INSET);
-            if fluent_flat_text_button(ui, palette, Id::new("pt_add_entry_btn"), Some("+"), crate::i18n::tr("settings.bridges.add_transport")).clicked() {
-                cfg.transports.entries.push(TransportEntry::default());
-            }
             if fluent_flat_text_button(ui, palette, Id::new("pt_reset_def_btn"), Some("↺"), crate::i18n::tr("settings.bridges.reset_defaults")).clicked() {
                 cfg.transports = tcp_core::config::TransportsConfig::default();
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if fluent_flat_text_button(ui, palette, Id::new("pt_clear_all_btn"), Some("🗑"), crate::i18n::tr("settings.bridges.clear_all")).clicked() {
-                    cfg.transports.entries.clear();
-                }
-            });
         });
 
         for (idx, pt) in cfg.transports.entries.iter_mut().enumerate() {
@@ -8928,18 +9437,6 @@ fn render_pluggable_transports_card(
                                 .strong()
                                 .color(palette.text_primary),
                         );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if fluent_right_flat_button(
-                                ui,
-                                palette,
-                                Id::new(("pt_del_btn", idx)),
-                                crate::i18n::tr("settings.bridges.remove"),
-                            )
-                            .clicked()
-                            {
-                                del = Some(idx);
-                            }
-                        });
                     });
                     ui.add_space(4.0);
 
@@ -8957,21 +9454,19 @@ fn render_pluggable_transports_card(
                         "disabled" => crate::i18n::tr("settings.bridges.disabled"),
                         _ => crate::i18n::tr("settings.bridges.auto"),
                     };
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(crate::i18n::tr("settings.bridges.type")).color(palette.text_primary));
-                                ui.label(RichText::new(role_txt).color(palette.text_secondary));
+                    crate::widgets::text_and_controls(
+                        ui,
+                        Id::new(("pt_entry_row", idx)),
+                        |ui| {
+                            crate::reflow::wrapped(ui, |ui| {
+                                crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![RichText::new(crate::i18n::tr("settings.bridges.type")).color(palette.text_primary).into(), RichText::new(role_txt).color(palette.text_secondary).into()]);
                                 ui.add_space(12.0);
-                                ui.label(RichText::new(crate::i18n::tr("settings.bridges.state")).color(palette.text_primary));
-                                ui.label(RichText::new(state_txt).color(palette.text_secondary));
+                                crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![RichText::new(crate::i18n::tr("settings.bridges.state")).color(palette.text_primary).into(), RichText::new(state_txt).color(palette.text_secondary).into()]);
                                 ui.add_space(12.0);
-                                ui.label(RichText::new(crate::i18n::tr("settings.bridges.executable")).color(palette.text_primary));
-                                ui.label(RichText::new(if pt.executable.trim().is_empty() { unset } else { pt.executable.as_str() }).color(palette.text_secondary));
+                                crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![RichText::new(crate::i18n::tr("settings.bridges.executable")).color(palette.text_primary).into(), RichText::new(if pt.executable.trim().is_empty() { unset } else { pt.executable.as_str() }).color(palette.text_secondary).into()]);
                             });
                             ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(crate::i18n::tr("settings.bridges.arguments")).color(palette.text_primary));
+                            crate::reflow::wrapped(ui, |ui| {
                                 let args_disp = if !pt.use_args {
                                     crate::i18n::tr("settings.bridges.not_used")
                                 } else if pt.args.trim().is_empty() {
@@ -8979,13 +9474,13 @@ fn render_pluggable_transports_card(
                                 } else {
                                     pt.args.as_str()
                                 };
-                                ui.label(RichText::new(args_disp).color(palette.text_secondary));
+                                let args_label = RichText::new(crate::i18n::tr("settings.bridges.arguments")).color(palette.text_primary);
+                                crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![args_label.into(), RichText::new(args_disp).color(palette.text_secondary).into()]);
                                 ui.add_space(12.0);
-                                ui.label(RichText::new("ServerOptions:").color(palette.text_primary));
-                                ui.label(RichText::new(if pt.server_options.trim().is_empty() { unset } else { pt.server_options.as_str() }).color(palette.text_secondary));
+                                crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![RichText::new("ServerOptions:").color(palette.text_primary).into(), RichText::new(if pt.server_options.trim().is_empty() { unset } else { pt.server_options.as_str() }).color(palette.text_secondary).into()]);
                             });
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        },
+                        |ui| {
                             if fluent_right_flat_button(
                                 ui,
                                 palette,
@@ -9011,8 +9506,8 @@ fn render_pluggable_transports_card(
                                     );
                                 });
                             }
-                        });
-                    });
+                        },
+                    );
                     if ui.ctx().data(|d| d.get_temp::<bool>(pt_open)).unwrap_or(false) {
                         let mut draft = ui.ctx().data(|d| {
                             d.get_temp::<[String; 4]>(pt_draft).unwrap_or_else(|| {
@@ -9101,9 +9596,6 @@ fn render_pluggable_transports_card(
         }
         });
     });
-    if let Some(i) = del {
-        cfg.transports.entries.remove(i);
-    }
 }
 
 fn moat_route_label(route: &str) -> &'static str {
@@ -9118,14 +9610,16 @@ fn moat_route_label(route: &str) -> &'static str {
 /// How Moat requests are sent (shared by the built-in update and the recommendations).
 fn moat_route_dropdown(ui: &mut Ui, palette: &FluentPalette, cfg: &mut AppConfig) {
     use tcp_core::config::MoatRouteMode;
-    crate::widgets::row_label_hint(ui, palette, crate::i18n::tr("settings.moat.route"), crate::i18n::tr("settings.moat.route_hint"));
-    let opts = [
-        (MoatRouteMode::Auto, crate::i18n::tr("settings.moat.route_auto")),
-        (MoatRouteMode::ViaTor, crate::i18n::tr("settings.moat.route_tor")),
-        (MoatRouteMode::Meek, crate::i18n::tr("settings.moat.route_meek")),
-        (MoatRouteMode::Direct, crate::i18n::tr("settings.moat.route_direct")),
-    ];
-    fluent_dropdown(ui, palette, Id::new("moat_route_dd"), &mut cfg.network.moat_route, &opts, 180.0);
+    crate::widgets::row_group(ui, Id::new("moat_route_grp"), |ui| {
+        crate::widgets::row_label_hint(ui, palette, crate::i18n::tr("settings.moat.route"), crate::i18n::tr("settings.moat.route_hint"));
+        let opts = [
+            (MoatRouteMode::Auto, crate::i18n::tr("settings.moat.route_auto")),
+            (MoatRouteMode::ViaTor, crate::i18n::tr("settings.moat.route_tor")),
+            (MoatRouteMode::Meek, crate::i18n::tr("settings.moat.route_meek")),
+            (MoatRouteMode::Direct, crate::i18n::tr("settings.moat.route_direct")),
+        ];
+        fluent_dropdown(ui, palette, Id::new("moat_route_dd"), &mut cfg.network.moat_route, &opts, 180.0);
+    });
 }
 
 /// Recommended bridges for a country from Moat's circumvention settings and map.
@@ -9138,50 +9632,54 @@ fn render_moat_settings_card(
 ) -> Option<SettingsAction> {
     let mut action = None;
     fluent_card(ui, palette, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        crate::reflow::wrapped(ui, |ui| {
             crate::widgets::title_hint(ui, palette, crate::i18n::tr("settings.moat.reco_title"), 15.0, true, crate::i18n::tr("settings.moat.reco_hint"));
         });
         ui.label(RichText::new(crate::i18n::tr("settings.moat.reco_desc")).size(12.5).color(palette.text_secondary));
         ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            row_label(ui, palette, crate::i18n::tr("settings.moat.country"));
-            let w = 70.0;
-            if fluent_text_edit(ui, palette, &mut cfg.network.moat_country, "cn", false, w).changed() {
-                cfg.network.moat_country = cfg
-                    .network
-                    .moat_country
-                    .chars()
-                    .filter(|c| c.is_ascii_alphabetic())
-                    .take(2)
-                    .collect::<String>()
-                    .to_ascii_lowercase();
-            }
-            let cc = cfg.network.moat_country.clone();
-            if cc.len() == 2 {
-                ui.label(RichText::new(crate::views::icons::country_name(&cc)).size(12.5));
-            } else {
-                ui.label(RichText::new(crate::i18n::tr("settings.moat.country_auto")).size(12.0).color(palette.text_secondary));
-            }
+        crate::reflow::wrapped(ui, |ui| {
+            crate::widgets::row_group(ui, Id::new("moat_country_grp"), |ui| {
+                row_label(ui, palette, crate::i18n::tr("settings.moat.country"));
+                let w = 70.0;
+                if fluent_text_edit(ui, palette, &mut cfg.network.moat_country, "cn", false, w).changed() {
+                    cfg.network.moat_country = cfg
+                        .network
+                        .moat_country
+                        .chars()
+                        .filter(|c| c.is_ascii_alphabetic())
+                        .take(2)
+                        .collect::<String>()
+                        .to_ascii_lowercase();
+                }
+                let cc = cfg.network.moat_country.clone();
+                if cc.len() == 2 {
+                    ui.label(RichText::new(crate::views::icons::country_name(&cc)).size(12.5));
+                } else {
+                    ui.label(RichText::new(crate::i18n::tr("settings.moat.country_auto")).size(12.0).color(palette.text_secondary));
+                }
+            });
             moat_route_dropdown(ui, palette, cfg);
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(moat.busy.is_none(), |ui| {
-                let lbl = if moat.busy == Some(MoatJobKind::Settings) {
-                    crate::i18n::tr("settings.moat.querying")
-                } else {
-                    crate::i18n::tr("settings.moat.get_reco")
-                };
-                if fluent_flat_text_button(ui, palette, Id::new("moat_get_reco"), Some("🔎"), lbl).clicked() {
-                    action = Some(SettingsAction::MoatRequestSettings);
-                }
-                let lbl = if moat.busy == Some(MoatJobKind::Map) {
-                    crate::i18n::tr("settings.moat.querying")
-                } else {
-                    crate::i18n::tr("settings.moat.get_map")
-                };
-                if fluent_flat_text_button(ui, palette, Id::new("moat_get_map"), Some("🗺"), lbl).clicked() {
-                    action = Some(SettingsAction::MoatFetchMap);
-                }
+        crate::reflow::wrapped(ui, |ui| {
+            crate::widgets::row_group(ui, Id::new("moat_query_grp"), |ui| {
+                ui.add_enabled_ui(moat.busy.is_none(), |ui| {
+                    let lbl = if moat.busy == Some(MoatJobKind::Settings) {
+                        crate::i18n::tr("settings.moat.querying")
+                    } else {
+                        crate::i18n::tr("settings.moat.get_reco")
+                    };
+                    if fluent_flat_text_button(ui, palette, Id::new("moat_get_reco"), Some("🔎"), lbl).clicked() {
+                        action = Some(SettingsAction::MoatRequestSettings);
+                    }
+                    let lbl = if moat.busy == Some(MoatJobKind::Map) {
+                        crate::i18n::tr("settings.moat.querying")
+                    } else {
+                        crate::i18n::tr("settings.moat.get_map")
+                    };
+                    if fluent_flat_text_button(ui, palette, Id::new("moat_get_map"), Some("🗺"), lbl).clicked() {
+                        action = Some(SettingsAction::MoatFetchMap);
+                    }
+                });
             });
             if !moat.status.is_empty() {
                 ui.label(
@@ -9272,8 +9770,8 @@ fn render_moat_settings_card(
             ui.add_space(4.0);
             fluent_card_divider(ui, palette);
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(crate::trf!("settings.moat.map_title", n = moat.map.len())).size(13.0).strong());
+            crate::reflow::wrapped_controls(ui, |ui| {
+                crate::widgets::row_texts(ui, crate::widgets::RowSep::None, vec![RichText::new(crate::trf!("settings.moat.map_title", n = moat.map.len())).size(13.0).strong().into()]);
                 fluent_text_edit(ui, palette, &mut moat.map_filter, crate::i18n::tr("settings.moat.map_filter"), false, 160.0);
             });
             let f = moat.map_filter.trim().to_lowercase();
@@ -9314,6 +9812,17 @@ enum BackupStep {
 }
 
 const BACKUP_STATUS: &str = "settings_backup_status";
+
+/// Where a page leaves the reason of a failed save for the app to show.
+pub fn save_error_id() -> egui::Id {
+    egui::Id::new("page_save_error")
+}
+
+fn save_templates(ctx: &egui::Context, store: &mut FilterTemplateStore, path: &std::path::Path) {
+    if let Err(e) = store.save_atomic(path) {
+        ctx.data_mut(|d| d.insert_temp(save_error_id(), e.to_string()));
+    }
+}
 
 /// Shows the outcome of a backup or restore on the backup card.
 pub fn set_backup_status(ctx: &egui::Context, msg: String, ok: bool) {
@@ -9439,12 +9948,12 @@ fn render_backup_card(ui: &mut Ui, palette: &FluentPalette, cfg: &mut AppConfig,
     let profile_dir = tor_data_dir.parent().unwrap_or(tor_data_dir);
     let mut status: Option<(String, bool)> = ui.ctx().data(|d| d.get_temp(Id::new(BACKUP_STATUS)));
     fluent_card(ui, palette, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        crate::reflow::wrapped(ui, |ui| {
             crate::widgets::title_hint(ui, palette, crate::i18n::tr("settings.secrets.title"), 15.0, true, crate::i18n::tr("settings.secrets.hint"));
         });
         ui.label(RichText::new(crate::i18n::tr("settings.secrets.desc")).size(12.5).color(palette.text_secondary));
         ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
+        crate::reflow::wrapped(ui, |ui| {
             if fluent_flat_text_button(ui, palette, Id::new("settings_export_btn"), Some("⬆"), crate::i18n::tr("backup.export")).clicked() {
                 let items = tcp_core::backup::available(cfg, profile_dir).into_iter().map(|i| (i, true)).collect();
                 let step = BackupStep::Export { items, password: Zeroizing::default(), confirm: Zeroizing::default() };
@@ -9522,7 +10031,7 @@ fn render_backup_card(ui: &mut Ui, palette: &FluentPalette, cfg: &mut AppConfig,
                     backup_item_list(ui, palette, dlg_id.with("import"), items, |i| restore_blocked(i, cfg, tor_running));
                     if items.iter().any(|(i, on)| *on && i.can_merge()) {
                         ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
+                        crate::reflow::wrapped(ui, |ui| {
                             crate::widgets::title_hint(ui, palette, crate::i18n::tr("backup.mode"), 13.0, false, crate::i18n::tr("backup.mode_hint"));
                         });
                         let mut sel = usize::from(*replace);
@@ -9648,5 +10157,67 @@ mod network_preset_tests {
         assert!(cfg.network.reject_plaintext_ports.is_empty());
         assert_eq!(cfg.network.socks_port, 19050);
         assert_eq!(cfg.network.bridges.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod dead_setting_tests {
+    use std::path::Path;
+
+    fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                sources(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push((p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+    }
+
+    /// The settings (`cfg.group.name`) some control can change.
+    fn edited(src: &str) -> Vec<String> {
+        src.split("&mut cfg.")
+            .skip(1)
+            .filter_map(|r| {
+                let path: String = r.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.').collect();
+                path.split('.').nth(1).map(str::to_string)
+            })
+            .collect()
+    }
+
+    /// A control that only stores its value does nothing for the user.
+    #[test]
+    fn every_setting_with_a_control_is_read_somewhere() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut files = Vec::new();
+        for c in ["tcp-core/src", "tcp-gui/src", "tcp-win32/src"] {
+            sources(&root.join(c), &mut files);
+        }
+        files.retain(|(n, _)| !n.starts_with("i18n"));
+        for (_, s) in files.iter_mut().filter(|(n, _)| n == "config.rs") {
+            // Limiting a value to its range is not a use of it.
+            let at = s.find("pub fn sanitize(&mut self)").unwrap();
+            let end = at + s[at..].find("\n    }").unwrap();
+            s.replace_range(at..end, "");
+        }
+        let mut names: Vec<String> = files.iter().flat_map(|(_, s)| edited(s)).collect();
+        names.sort();
+        names.dedup();
+        assert!(names.len() > 50, "the scan finds the controls");
+        let read = |name: &str| {
+            files.iter().any(|(_, s)| {
+                s.match_indices(name).any(|(i, _)| {
+                    let (before, after) = (&s[..i], &s[i + name.len()..]);
+                    let whole = before.ends_with('.') && !after.starts_with(|c: char| c.is_alphanumeric() || c == '_');
+                    let line = &before[before.rfind('\n').map_or(0, |n| n + 1)..];
+                    let path = line.rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.')).map_or("", |n| &line[..=n]);
+                    let set = after.trim_start().starts_with('=') && !after.trim_start().starts_with("==");
+                    whole && !path.ends_with("&mut ") && !set
+                })
+            })
+        };
+        let dead: Vec<&String> = names.iter().filter(|n| !read(n)).collect();
+        assert!(dead.is_empty(), "stored but never read: {dead:?}");
     }
 }

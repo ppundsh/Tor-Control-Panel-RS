@@ -9,6 +9,9 @@ description = "Windows 11 native integration: DWM theme/accent, Job Object sandb
 
 [dependencies]
 tcp-core = { path = "../tcp-core" }
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_UI_HiDpi"] }
 windows-core.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

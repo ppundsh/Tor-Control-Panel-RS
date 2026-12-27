@@ -221,7 +221,7 @@ impl TcpApp {
             BookLock::Off => {
                 if self.cfg.icon_key.is_empty() {
                     self.cfg.icon_key = Zeroizing::new(IconStore::new_key());
-                    let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                    self.save_settings();
                 }
                 self.tidy_icon_cache();
             }
@@ -362,7 +362,10 @@ impl TcpApp {
                 self.rekey_icons();
                 self.cfg.book_lock = BookLock::Open(v);
                 if self.save_book() {
-                    self.bm_lock_msg = ok("lock.enabled");
+                    self.bm_lock_msg = match self.book_copies_note() {
+                        Some(note) => Some((note, false)),
+                        None => ok("lock.enabled"),
+                    };
                 }
                 self.bm_last_use = Instant::now();
             }

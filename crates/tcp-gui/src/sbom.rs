@@ -98,17 +98,31 @@ pub fn inspect_external_components(exe_dir: &Path, tor_dir: &Path) -> Vec<Extern
                 sha256,
             }
         })
-        .chain(std::iter::once(ExternalComponentInfo {
-            // Embedded in the executable: flag-icons (MIT License, Panayiotis Lipiridis),
-            // rasterised into assets/flags_48x36.png.
-            name: "flag-icons (MIT)".to_string(),
-            role: "Country flags (embedded)".to_string(),
-            path: "embedded: assets/flags_48x36.png".to_string(),
-            exists: true,
-            version: "7.8.0".to_string(),
-            sha256: "bab5f001b0a15b7f48e06d16a70bc0cfa18ec1bfe2168796566e5562efc02734".to_string(),
-        }))
+        .chain(std::iter::once(embedded_flags()))
         .collect()
+}
+
+/// Embedded in the executable: flag-icons (MIT License, Panayiotis Lipiridis),
+/// rasterised into assets/flags_48x36.png.
+fn embedded_flags() -> ExternalComponentInfo {
+    ExternalComponentInfo {
+        name: "flag-icons (MIT)".to_string(),
+        role: "Country flags (embedded)".to_string(),
+        path: "embedded: assets/flags_48x36.png".to_string(),
+        exists: true,
+        version: "7.8.0".to_string(),
+        sha256: "bab5f001b0a15b7f48e06d16a70bc0cfa18ec1bfe2168796566e5562efc02734".to_string(),
+    }
+}
+
+/// The CycloneDX file of a release: what is inside the program, without the components
+/// found on this computer.
+pub fn release_cyclonedx_json() -> Result<String, String> {
+    let crates = load_embedded_sbom();
+    if crates.is_empty() {
+        return Err("this build has no package list".into());
+    }
+    Ok(export_cyclonedx_json(&crates, &[embedded_flags()]))
 }
 
 /// Target triple the crate list was resolved for (set by build.rs).
@@ -174,4 +188,18 @@ pub fn export_cyclonedx_json(
         "components": components,
     });
     serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_release_file_lists_what_is_inside_the_program() {
+        let doc: serde_json::Value = serde_json::from_str(&release_cyclonedx_json().unwrap()).unwrap();
+        assert_eq!(doc["bomFormat"], "CycloneDX");
+        let names: Vec<&str> = doc["components"].as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
+        assert!(names.contains(&"egui") && names.contains(&"flag-icons (MIT)"));
+        assert!(!names.contains(&crate::platform::TOR_EXE_NAME));
+    }
 }

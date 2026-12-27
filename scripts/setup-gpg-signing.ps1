@@ -10,7 +10,7 @@
       3. 設定 git：gpg.format=openpgp、gpg.program、user.signingkey、commit / tag 一律簽章
       4. 啟用 .githooks/pre-push（未用這把金鑰簽章的 commit / tag 拒絕推送）
       5. 把金鑰的公開金鑰值加入 assets\release-approvers.pub（gpg --export-ssh-key，不含 email），
-         之後建置的 Tor Control Panel RS 只接受附有這把金鑰核准簽章（scripts\approve-release.ps1）的更新
+         之後建置的 Tor Control Panel RS 只接受附有這把金鑰核准簽章（ds approve）的更新
       6. 實際簽一次測試資料（需要 YubiKey PIN；若設了觸碰原則還要觸碰）
 
     預設只設定這個 repo；加 -Global 則簽章設定寫入全域（所有 repo）。
@@ -229,4 +229,4 @@ if ($ykman) {
 } else {
     Write-Host '    安裝 YubiKey Manager 後執行：ykman openpgp keys set-touch sig on' -ForegroundColor Yellow
 }
-Write-Host "`n完成。之後 commit / tag 會自動以 $SigningKey 簽章；發行時執行 scripts\approve-release.ps1。" -ForegroundColor Green
+Write-Host "`n完成。之後 commit / tag 會自動以 $SigningKey 簽章；發行時執行 ds release 與 ds approve。" -ForegroundColor Green

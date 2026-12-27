@@ -358,6 +358,16 @@ pub fn set_native_menu_theme(dark_mode: bool) {
     }
 }
 
+/// A popup menu (the tray menu) of the calling thread is open. Its messages are handled
+/// while it is shown, so the interface keeps running; the menu must not be replaced then.
+pub fn popup_menu_open() -> bool {
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO, GUI_POPUPMENUMODE};
+    let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    // SAFETY: only reads the state of the calling thread into `info`.
+    unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut info) }.is_ok() && info.flags.contains(GUI_POPUPMENUMODE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,6 +393,37 @@ mod tests {
             return LRESULT(0);
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    static OPEN_SEEN: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "system" fn close_menu_timer(_hwnd: HWND, _msg: u32, _id: usize, _time: u32) {
+        OPEN_SEEN.store(popup_menu_open(), Ordering::SeqCst);
+        let _ = windows::Win32::UI::WindowsAndMessaging::EndMenu();
+    }
+
+    #[test]
+    fn an_open_popup_menu_is_noticed() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            AppendMenuW, CreatePopupMenu, DestroyMenu, KillTimer, SetTimer, TrackPopupMenu, MF_STRING, TPM_LEFTALIGN,
+        };
+        assert!(!popup_menu_open());
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("STATIC"), w!("TCP_Win32_Menu_Test"), WS_OVERLAPPEDWINDOW, 0, 0, 10, 10, None, None, None, None,
+            )
+            .expect("CreateWindowExW");
+            let menu = CreatePopupMenu().expect("CreatePopupMenu");
+            AppendMenuW(menu, MF_STRING, 1, w!("x")).expect("AppendMenuW");
+            let timer = SetTimer(hwnd, 1, 30, Some(close_menu_timer));
+            assert_ne!(timer, 0);
+            let _ = TrackPopupMenu(menu, TPM_LEFTALIGN, 0, 0, 0, hwnd, None);
+            let _ = KillTimer(hwnd, 1);
+            let _ = DestroyMenu(menu);
+            let _ = DestroyWindow(hwnd);
+        }
+        assert!(OPEN_SEEN.load(Ordering::SeqCst));
+        assert!(!popup_menu_open());
     }
 
     #[test]

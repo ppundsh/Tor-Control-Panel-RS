@@ -57,6 +57,21 @@ fn intern(s: String) -> &'static str {
     leaked
 }
 
+/// Like [`intern`] for a whole table: loading unchanged files again leaks nothing more.
+fn intern_table(t: AdvTable) -> &'static AdvTable {
+    static POOL: OnceLock<Mutex<Vec<&'static AdvTable>>> = OnceLock::new();
+    let mut pool = POOL
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = pool.iter().copied().find(|p| **p == t) {
+        return existing;
+    }
+    let leaked: &'static AdvTable = Box::leak(Box::new(t));
+    pool.push(leaked);
+    leaked
+}
+
 fn clean_value(v: &str) -> String {
     v.chars()
         .filter(|&c| (c == '\n' || !c.is_control()) && !tcp_core::sanitize::is_spoofing_char(c))
@@ -223,7 +238,7 @@ impl TranslationRegistry {
                 unknown += 1;
             }
         }
-        texts.adv = Box::leak(Box::new(adv));
+        texts.adv = intern_table(adv);
 
         let verb = match existing {
             Some(i) => {
@@ -348,6 +363,17 @@ mod tests {
             .iter()
             .any(|(c, n)| c == "ja" && n == "日本語"));
         assert!(r.report.iter().any(|l| l.contains("未知 1")));
+    }
+
+    #[test]
+    fn reloading_unchanged_files_keeps_the_same_table() {
+        let d = tmpdir("reload");
+        std::fs::write(d.join("ja.toml"), "[meta]\ncode=\"ja\"\nname=\"x\"\nbase=\"en\"\n[texts]\n\"adv.client.title\"=\"y\"\n").unwrap();
+        let table = || TranslationRegistry::load(&d).get("ja").adv;
+        let first = table();
+        assert!(std::ptr::eq(first, table()), "nothing more is kept in memory");
+        std::fs::write(d.join("ja.toml"), "[meta]\ncode=\"ja\"\nname=\"x\"\nbase=\"en\"\n[texts]\n\"adv.client.title\"=\"z\"\n").unwrap();
+        assert_eq!(TranslationRegistry::load(&d).get("ja").x("adv.client.title"), "z", "a changed file is read");
     }
 
     #[test]

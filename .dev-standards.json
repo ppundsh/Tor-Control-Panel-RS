@@ -1,0 +1,30 @@
+{
+  "$comment": "dev-standards project settings (docs/ds-commands.zh-TW.md). check runs with {scope} replaced by docs|core|full and must exit non-zero on failure. check and unitTest start empty in a new project and must be filled in; ds check refuses to run until check is set. profile: lite (small single-person tool, about 5 tasks at most, no parallel work: no knowledge base, task graph or board; the sheet dispatch block may be left out) or full (default when the key is missing); any other value is refused. scopes: path globs per tier; files matching no glob are full, and the highest tier wins. ui: path globs of the interface files (same syntax as scopes; docs/ds-commands.zh-TW.md section 3.6), read from local main; a branch that changes one needs a UI review to merge; empty = not set, ds merge only reminds. capacity.sessions: concurrent Claude sessions for ds task dispatch. runner.build: command line of the ds runner build action (empty = not set, the build action answers with an error). runner.actions: project actions for ds runner. Both are read from .dev-standards.json on local main.",
+  "primaryLanguage": "rust",
+  "type": "A",
+  "profile": "lite",
+  "check": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-checks.ps1 -Scope {scope}",
+  "unitTest": "cargo test --locked -p <crate> <filter>",
+  "scopes": {
+    "docs": ["*.md", "docs/**", "scripts/**", "tasks/**", "prototype/**"],
+    "core": ["crates/tcp-core/**"]
+  },
+  "ui": [
+    "crates/tcp-gui/src/views/**",
+    "crates/tcp-gui/src/app.rs",
+    "crates/tcp-gui/src/widgets.rs",
+    "crates/tcp-gui/src/theme_win11.rs",
+    "crates/tcp-gui/src/shell_layout.rs",
+    "crates/tcp-gui/src/list_anim.rs",
+    "crates/tcp-gui/src/reflow.rs",
+    "crates/tcp-gui/src/ident.rs",
+    "crates/tcp-gui/src/i18n.rs",
+    "crates/tcp-gui/src/i18n_ui.rs",
+    "crates/tcp-gui/src/i18n_adv.rs"
+  ],
+  "capacity": { "sessions": 2 },
+  "milestones": [
+    { "id": "M99", "name": "未來項目（有空閒資源時再考慮）" }
+  ],
+  "runner": { "build": "", "actions": [] }
+}

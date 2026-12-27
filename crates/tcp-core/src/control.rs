@@ -332,6 +332,16 @@ pub enum ControlCommand {
     Shutdown,
 }
 
+/// The channel for [`run_control_client`], filled with the commands for its start. None
+/// of them is lost, however many there are; there is room for `spare` more.
+pub fn command_channel(first: Vec<ControlCommand>, spare: usize) -> (mpsc::Sender<ControlCommand>, mpsc::Receiver<ControlCommand>) {
+    let (tx, rx) = mpsc::channel(first.len() + spare);
+    for c in first {
+        let _ = tx.try_send(c); // there is room for each
+    }
+    (tx, rx)
+}
+
 pub async fn run_control_client(
     port: u16,
     cookie_path: Option<&Path>,
@@ -376,6 +386,7 @@ pub async fn run_control_client(
         .write_all(b"GETINFO circuit-status stream-status\r\n")
         .await?;
     waiting.push_back(PendingReply::Status);
+    let mut first_status = true;
 
     loop {
         tokio::select! {
@@ -386,7 +397,9 @@ pub async fn run_control_client(
                 if reply.first().is_some_and(|l| l.code == "650") {
                     let first = &reply[0];
                     if let Some(mut ev) = parse_async_event(&format!("650 {}", first.text)) {
-                        let mut acts = Vec::new();
+                        // Traffic events arrive every second, so the hold ends on time.
+                        let now = std::time::Instant::now();
+                        let mut acts = iso.tick(now);
                         match &mut ev {
                             ControlEvent::Stream(st) => {
                                 if matches!(st.status.as_str(), "NEW" | "NEWRESOLVE") {
@@ -395,9 +408,12 @@ pub async fn run_control_client(
                                     }
                                 }
                                 let src = (!st.source_app.is_empty()).then_some(st.source_app.as_str());
-                                acts = iso.on_stream(st, src, std::time::Instant::now());
+                                acts.extend(iso.on_stream(st, src, now));
+                                if lookup.is_some() && is_tor_over_tor_refusal(st) {
+                                    acts.extend(iso.on_refused(now));
+                                }
                             }
-                            ControlEvent::Circuit(c) => acts = iso.on_circuit(&c.id, c.status),
+                            ControlEvent::Circuit(c) => acts.extend(iso.on_circuit(&c.id, c.status)),
                             _ => {}
                         }
                         // Streams wait for these: send them before passing the event on.
@@ -409,6 +425,8 @@ pub async fn run_control_client(
                 let failed = reply.last().is_some_and(|l| !l.code.starts_with('2'));
                 match waiting.pop_front() {
                     Some(PendingReply::Status) => {
+                        // Streams may be waiting since an earlier control connection.
+                        let first = std::mem::take(&mut first_status);
                         for l in &reply {
                             let (key, inline) = l.text.split_once('=').unwrap_or((l.text.as_str(), ""));
                             let is_circ = key == "circuit-status";
@@ -423,6 +441,10 @@ pub async fn run_control_client(
                                         let _ = event_tx.send(ControlEvent::Circuit(c)).await;
                                     }
                                 } else if let Some(st) = parse_stream_line(row) {
+                                    if first && matches!(st.status.as_str(), "NEW" | "NEWRESOLVE") {
+                                        let acts = iso.on_stream(&st, None, std::time::Instant::now());
+                                        run_iso_actions(acts, &mut write_half, &mut waiting, &event_tx).await?;
+                                    }
                                     let _ = event_tx.send(ControlEvent::Stream(st)).await;
                                 }
                             }
@@ -1069,6 +1091,20 @@ fn parse_stream_line(st: &str) -> Option<StreamInfo> {
     })
 }
 
+/// Whether Tor refused this stream because it goes to the address of a relay (Tor traffic
+/// sent through Tor): closed before it had a circuit, for an IP address, as a protocol
+/// violation. The target must be as Tor reported it (not masked).
+pub fn is_tor_over_tor_refusal(st: &StreamInfo) -> bool {
+    let Some((host, port)) = st.target.rsplit_once(':') else {
+        return false;
+    };
+    st.status == "FAILED"
+        && st.circuit_id == "0"
+        && st.reason == "TORPROTOCOL"
+        && host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok()
+        && port.parse::<u16>().is_ok_and(|p| p != 0)
+}
+
 /// Extracts the assigned numeric circuit ID from an `EXTENDED <id>` reply.
 pub fn parse_extended_circuit_id(reply_text: &str) -> Option<String> {
     let id = reply_text.trim().strip_prefix("EXTENDED ")?.split_whitespace().next()?;
@@ -1078,6 +1114,30 @@ pub fn parse_extended_circuit_id(reply_text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_connection_to_a_relay_is_recognised() {
+        let refused = |line: &str| match parse_async_event(line) {
+            Some(ControlEvent::Stream(st)) => is_tor_over_tor_refusal(&st),
+            _ => false,
+        };
+        for target in ["192.0.2.1:443", "[2001:db8::1]:443", "2001:db8::1:443"] {
+            assert!(refused(&format!("650 STREAM 66 FAILED 0 {target} REASON=TORPROTOCOL CLIENT_PROTOCOL=SOCKS5")), "{target}");
+        }
+        for line in [
+            "650 STREAM 66 NEW 0 192.0.2.1:443 SOURCE_ADDR=127.0.0.1:54082 PURPOSE=USER",
+            // Follows FAILED for the same stream.
+            "650 STREAM 66 CLOSED 0 192.0.2.1:443 REASON=TORPROTOCOL",
+            "650 STREAM 66 FAILED 12 192.0.2.1:443 REASON=TORPROTOCOL",
+            "650 STREAM 66 FAILED 0 192.0.2.1:443 REASON=TIMEOUT",
+            "650 STREAM 66 FAILED 0 192.0.2.1:0 REASON=TORPROTOCOL",
+            "650 STREAM 66 FAILED 0 bad.onion:443 REASON=TORPROTOCOL",
+            "650 STREAM 66 FAILED 0 : REASON=TORPROTOCOL",
+            "650 STREAM 66 FAILED 0 443 REASON=TORPROTOCOL",
+        ] {
+            assert!(!refused(line), "{line}");
+        }
+    }
 
     #[test]
     fn parses_bw_and_circ_events() {
@@ -1219,11 +1279,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_command_for_the_start_is_lost() {
+        let mut first: Vec<ControlCommand> = (0..200).map(|_| ControlCommand::Reload).collect();
+        first.push(ControlCommand::SetAppIsolation(true, crate::app_isolation::IsoOptions::default()));
+        let (tx, mut rx) = command_channel(first, 1);
+        assert!(tx.try_send(ControlCommand::NewNym).is_ok());
+        let mut got = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            got.push(c);
+        }
+        assert_eq!(got.len(), 202);
+        assert!(matches!(got[200], ControlCommand::SetAppIsolation(true, _)));
+    }
+
+    #[tokio::test]
     async fn maintenance_commands_use_the_names_tor_accepts() {
         // DROPGUARDS and DROPTIMEOUTS are commands of their own; CLEARDNSCACHE is a signal.
         assert_eq!(line_sent_for(ControlCommand::DropGuards).await, "DROPGUARDS");
         assert_eq!(line_sent_for(ControlCommand::DropTimeouts).await, "DROPTIMEOUTS");
         assert_eq!(line_sent_for(ControlCommand::ClearDnsCache).await, "SIGNAL CLEARDNSCACHE");
+    }
+
+    /// Tor keeps `__LeaveStreamsUnattached` when a control connection ends, so streams may
+    /// be waiting when the next one starts. Returns the commands sent for them.
+    async fn sent_for_streams_left_waiting(isolate: bool) -> Vec<String> {
+        use tokio::io::AsyncBufReadExt;
+        let server = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        cmd_tx
+            .send(ControlCommand::SetAppIsolation(isolate, crate::app_isolation::IsoOptions::default()))
+            .await
+            .unwrap();
+        let client = tokio::spawn(async move { run_control_client(port, None, None, event_tx, cmd_rx).await });
+        let (sock, _) = server.accept().await.unwrap();
+        let (r, mut w) = sock.into_split();
+        let mut lines = BufReader::new(r).lines();
+        for reply in ["250-PROTOCOLINFO 1\r\n250-AUTH METHODS=NULL\r\n250 OK\r\n", "250 OK\r\n", "250 OK\r\n"] {
+            lines.next_line().await.unwrap().unwrap();
+            w.write_all(reply.as_bytes()).await.unwrap();
+        }
+        let mut sent = Vec::new();
+        while let Ok(Ok(Some(l))) = tokio::time::timeout(std::time::Duration::from_millis(400), lines.next_line()).await {
+            let reply = match l.as_str() {
+                // Stream 6 is reported after the list was made, before Tor reads SETCONF.
+                "GETINFO circuit-status stream-status" => {
+                    "250-circuit-status=\r\n250+stream-status=\r\n4 SUCCEEDED 3 a.com:80\r\n5 NEW 0 a.com:80\r\n.\r\n250 OK\r\n650 STREAM 6 NEW 0 b.com:80 PURPOSE=USER\r\n"
+                }
+                "EXTENDCIRCUIT 0" => "250 EXTENDED 7\r\n",
+                _ => "250 OK\r\n",
+            };
+            w.write_all(reply.as_bytes()).await.unwrap();
+            sent.push(l);
+        }
+        client.abort();
+        sent
+    }
+
+    #[tokio::test]
+    async fn streams_left_waiting_by_an_earlier_connection_are_not_forgotten() {
+        for _ in 0..4 {
+            let sent = sent_for_streams_left_waiting(false).await;
+            for want in ["ATTACHSTREAM 5 0", "ATTACHSTREAM 6 0"] {
+                assert_eq!(sent.iter().filter(|l| *l == want).count(), 1, "{want}: {sent:?}");
+            }
+            assert!(!sent.iter().any(|l| l.starts_with("ATTACHSTREAM 4")), "{sent:?}");
+            // With isolation they wait for a circuit of their program, never one of Tor's choice.
+            let sent = sent_for_streams_left_waiting(true).await;
+            assert!(sent.iter().any(|l| l == "EXTENDCIRCUIT 0"), "{sent:?}");
+            assert!(!sent.iter().any(|l| l.starts_with("ATTACHSTREAM")), "{sent:?}");
+        }
     }
 
     #[tokio::test]
@@ -1263,6 +1389,17 @@ mod tests {
         // A stream with SOCKS credentials is left to Tor.
         w.write_all(b"250 OK\r\n650 STREAM 6 NEW 0 b.com:443 SOURCE_ADDR=127.0.0.1:1235 PURPOSE=USER SOCKS_USERNAME=\"b.com\"\r\n").await.unwrap();
         assert_eq!(next().await, "ATTACHSTREAM 6 0");
+        // Without isolation, a refused stream makes the next ones wait for the lookup.
+        cmd_tx
+            .send(ControlCommand::SetAppIsolation(false, crate::app_isolation::IsoOptions::default()))
+            .await
+            .unwrap();
+        w.write_all(b"250 OK\r\n").await.unwrap();
+        while next().await != "SETCONF __LeaveStreamsUnattached=0" {}
+        w.write_all(b"250 OK\r\n650 STREAM 8 FAILED 0 192.0.2.1:9001 REASON=TORPROTOCOL\r\n").await.unwrap();
+        while next().await != "SETCONF __LeaveStreamsUnattached=1" {}
+        w.write_all(b"650 STREAM 9 NEW 0 192.0.2.1:9001 SOURCE_ADDR=127.0.0.1:1234 PURPOSE=USER\r\n").await.unwrap();
+        assert_eq!(next().await, "ATTACHSTREAM 9 0");
         // The stream event passed on names the program.
         let mut seen = None;
         while let Ok(ev) = event_rx.try_recv() {

@@ -141,6 +141,28 @@ pub fn verify_installer(data: &[u8], m: &Manifest) -> Result<(), String> {
 }
 
 pub fn verify_installer_with(data: &[u8], m: &Manifest, public_key: &str, approvers: &str) -> Result<(), String> {
+    verify_signature(data, m, public_key)?;
+    verify_approval(data, m, approvers)
+}
+
+/// The release workflow's own check of a signed program file, made before the maintainer's
+/// approval exists: `latest.json` parses, and the program file next to it (the last part
+/// of the address) carries a signature of the key in this build. Never used to install.
+pub fn verify_release_folder(manifest: &std::path::Path) -> Result<String, String> {
+    verify_release_folder_with(manifest, PUBLIC_KEY_FILE)
+}
+
+fn verify_release_folder_with(manifest: &std::path::Path, public_key: &str) -> Result<String, String> {
+    let text = std::fs::read_to_string(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    let m = update_core::parse_manifest(&text)?;
+    let name = m.url.rsplit('/').next().unwrap_or_default();
+    let file = manifest.with_file_name(name);
+    let data = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    verify_signature(&data, &m, public_key)?;
+    Ok(name.to_string())
+}
+
+fn verify_signature(data: &[u8], m: &Manifest, public_key: &str) -> Result<(), String> {
     if data.len() < 2 || &data[..2] != b"MZ" {
         return Err("the download is not a Windows executable".into());
     }
@@ -148,8 +170,7 @@ pub fn verify_installer_with(data: &[u8], m: &Manifest, public_key: &str, approv
     let pk = minisign_verify::PublicKey::from_base64(&key).map_err(|e| format!("public key: {e}"))?;
     let sig = minisign_verify::Signature::decode(&m.signature).map_err(|e| format!("signature: {e}"))?;
     pk.verify(data, &sig, true)
-        .map_err(|e| format!("installer signature verification failed: {e}"))?;
-    verify_approval(data, m, approvers)
+        .map_err(|e| format!("installer signature verification failed: {e}"))
 }
 
 fn verify_approval(data: &[u8], m: &Manifest, approvers: &str) -> Result<(), String> {
@@ -268,6 +289,49 @@ mod tests {
         assert!(verify_installer_with(&data, &m, "# none\n", "").is_err());
         // Approvers listed but no approval in the manifest.
         assert!(verify_installer_with(&data, &m, &pk, APPROVERS_FILE).is_err() || !approval_required());
+    }
+
+    /// `latest.json` as `ds approve` writes it: another file name, a `sha256` field and the
+    /// base64 of the whole .sig file, line end included.
+    #[test]
+    fn a_manifest_of_the_shared_release_tools_is_accepted() {
+        let data = b"MZ program".to_vec();
+        let (pk, sig) = minisign(1, &data);
+        let name = "tor-control-panel-rs-0.2.0-windows-x64-setup.exe";
+        let text = format!(
+            r#"{{"version":"0.2.0","notes":"- a\n- b","pub_date":"2026-12-27T00:00:00Z","platforms":{{"windows-x86_64":{{
+            "url":"https://github.com/ppundsh/tor-control-panel-rs/releases/download/v0.2.0/{name}",
+            "signature":"{}","sha256":"{}","approval":"-----BEGIN PGP SIGNATURE-----"}}}}}}"#,
+            b64(format!("{sig}\n").as_bytes()),
+            update_core::hex(&update_core::sha256(&data)),
+        );
+        let (info, m) = info_from_manifest(&text, "0.1.1").unwrap();
+        assert!(info.newer && info.approved);
+        verify_installer_with(&data, &m, &pk, "").unwrap();
+        // The approval is read from the same place and still has to be valid.
+        assert!(verify_installer_with(&data, &m, &pk, APPROVERS_FILE).unwrap_err().contains("approval"));
+
+        let dir = std::env::temp_dir().join(format!("tcp-release-folder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (json, exe) = (dir.join("latest.json"), dir.join(name));
+        std::fs::write(&json, &text).unwrap();
+        let missing = verify_release_folder_with(&json, &pk);
+        std::fs::write(&exe, &data).unwrap();
+        let good = verify_release_folder_with(&json, &pk);
+        std::fs::write(&exe, b"MZ another program").unwrap();
+        let changed = verify_release_folder_with(&json, &pk);
+        let _ = std::fs::remove_file(&exe);
+        let _ = std::fs::remove_file(&json);
+        let _ = std::fs::remove_dir(&dir);
+        assert_eq!(good.as_deref(), Ok(name));
+        assert!(missing.is_err() && changed.is_err());
+    }
+
+    /// `ds release` and `ds approve` accept only the bare key file.
+    #[test]
+    fn the_key_file_has_no_comments_of_its_own() {
+        assert_eq!(PUBLIC_KEY_FILE.lines().count(), 2);
+        assert!(update_core::normalize_public_key(PUBLIC_KEY_FILE).is_some());
     }
 
     #[test]

@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/ppundsh/tor-control-panel-rs"
@@ -43,7 +43,8 @@ egui = "0.31"
 egui_extras = { version = "0.31", features = ["image"] }
 egui_plot = "0.31"
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
-tray-icon = "0.19"
+# 0.21 and older (muda 0.17 and older) never free the bitmaps of menu icons.
+tray-icon = "0.27"
 rfd = "0.15"
 
 windows = { version = "0.58", features = [
@@ -52,6 +53,7 @@ windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Globalization",
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WindowsWebServices",
     "Win32_Networking_WinSock",
@@ -67,6 +69,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_WinRT",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_Controls",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

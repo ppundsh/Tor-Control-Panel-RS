@@ -1,0 +1,182 @@
+#!/bin/sh
+# dev-standards-template: pre-push v1
+# dev-standards pre-push (docs/ds-commands.zh-TW.md §9, docs/release-standard.md §7): two lines.
+#
+# origin (public repo; only ds release pushes there, local main never goes there):
+#   main     every new commit must be signed by a release approver (assets/release-approvers.pub,
+#            or user.signingkey when the project has no approvers file), and its tree must equal a
+#            local commit that passed the full check minus .publishignore (gates.mjs verify-public).
+#            DEV_STANDARDS_ALLOW_PUSH=1 (set by you, never by Claude) skips only the tree comparison.
+#            Deleting it is rejected.
+#   v* tags  signed annotated tag by an approver, pointing at a commit on origin main or on the
+#            main pushed with it; an existing tag is never deleted or moved.
+#   anything else is rejected.
+# dev (private handoff repo, docs/cross-device.md): main and feature|fix|hotfix/T-NNN-* branches
+#   under their own names, after a gitleaks scan of the pushed range; no signatures. Tags and
+#   other refs are rejected.
+# Any other remote (or a push URL) is rejected.
+remote="$1"
+zero=0000000000000000000000000000000000000000
+gpg_prog=$(git config gpg.program)
+[ -n "$gpg_prog" ] || gpg_prog=gpg
+root=$(git rev-parse --show-toplevel)
+approvers="$root/assets/release-approvers.pub"
+# Only the installed copy (install.ps1 links ~/dev-standards); no override, so a command cannot
+# point the hook at another gates.mjs.
+gates="$HOME/dev-standards/plugins/dev-workflow/hooks/scripts/gates.mjs"
+fail=0
+
+reject() { echo "pre-push: $*" >&2; fail=1; }
+
+signing_configured() { [ -f "$approvers" ] || [ -n "$(git config user.signingkey)" ]; }
+
+is_approver() { # $1 = signing key fingerprint from VALIDSIG
+  if [ -f "$approvers" ]; then
+    ssh=$("$gpg_prog" --export-ssh-key "$1!" 2>/dev/null | awk '{print $1" "$2}')
+    # a whole "openpgp <type> <key> [comment]" line; # comments and partial keys never match
+    [ -n "$ssh" ] && awk -v want="$ssh" '{ sub(/\r$/, "") } $1 == "openpgp" && ($2 " " $3) == want { found = 1 } END { exit !found }' "$approvers"
+  else
+    key=$(git config user.signingkey | tr -d '!' | tr 'abcdef' 'ABCDEF')
+    [ -n "$key" ] || return 1
+    case "$1" in *"$key") return 0 ;; *) return 1 ;; esac
+  fi
+}
+
+signer() { # $1 = verify-commit|verify-tag, $2 = object; prints the fingerprint of a good signature only
+  status=$(git "$1" --raw "$2" 2>&1) || return 0
+  if printf '%s\n' "$status" | LC_ALL=C grep -Eq '^\[GNUPG:\] (BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG)([[:space:]]|$)'; then
+    return 0
+  fi
+  # Exactly one line that starts with the status: other lines show the user ID, which the owner of
+  # a key chooses freely.
+  printf '%s\n' "$status" | LC_ALL=C awk '/^\[GNUPG:\] VALIDSIG / { n++; fpr = $3 } END { if (n == 1 && length(fpr) == 40 && fpr !~ /[^0-9A-F]/) print fpr }'
+}
+
+known_tip() { # $1 = remote sha, $2 = remote ref: a remote tip missing here would hide commits
+  [ "$1" = "$zero" ] && return 0
+  git cat-file -e "$1^{commit}" 2>/dev/null && return 0
+  reject "$remote has $2 at $1, which is not in this repo; fetch first (git fetch $remote)."
+  return 1
+}
+
+new_commits() { # $1 = local sha, $2 = remote sha
+  if [ "$2" = "$zero" ]; then
+    # a new main: the whole history; remote-tracking refs are local and could be planted
+    git rev-list "$1"
+  else
+    git rev-list "$2..$1"
+  fi
+}
+
+public_main() { # $1 = local sha, $2 = remote sha
+  if [ "$1" = "$zero" ]; then
+    reject "deleting main on $remote is not allowed."
+    return
+  fi
+  if ! signing_configured; then
+    reject "no release approver configured (assets/release-approvers.pub or user.signingkey); $remote main cannot be verified."
+    return
+  fi
+  known_tip "$2" refs/heads/main || return
+  if ! commits=$(new_commits "$1" "$2"); then
+    reject "cannot list the commits for $remote main."
+    return
+  fi
+  for c in $commits; do
+    fpr=$(signer verify-commit "$c")
+    if [ -z "$fpr" ] || ! is_approver "$fpr"; then
+      reject "commit $(git rev-parse --short "$c") for $remote main is not signed by a release approver (ds release signs it)."
+    fi
+  done
+  if [ "$DEV_STANDARDS_ALLOW_PUSH" = "1" ]; then
+    echo "pre-push: DEV_STANDARDS_ALLOW_PUSH=1: content comparison skipped (signatures still checked)." >&2
+  elif ! command -v node >/dev/null 2>&1; then
+    reject "node not found on PATH; it is needed to compare $remote main with the full-checked local commits."
+  elif [ ! -f "$gates" ]; then
+    reject "$gates not found; install dev-standards (scripts/install.ps1) before pushing main."
+  elif ! node "$gates" verify-public $commits; then
+    fail=1
+  fi
+}
+
+is_public() { # $1 = commit: on the remote's main, or on the main pushed now (checked by public_main)
+  for ref in "refs/remotes/$remote/main" "$pushed_main"; do
+    [ -n "$ref" ] && [ "$ref" != "$zero" ] || continue
+    git merge-base --is-ancestor "$1" "$ref" 2>/dev/null && return 0
+  done
+  return 1
+}
+
+public_tag() { # $1 = remote ref, $2 = local sha, $3 = remote sha
+  name=${1#refs/tags/}
+  if [ "$2" = "$zero" ] || [ "$3" != "$zero" ]; then
+    reject "tag $name already exists on $remote; published tags are never deleted or moved."
+    return
+  fi
+  fpr=$(signer verify-tag "$2")
+  if [ "$(git cat-file -t "$2")" != tag ] || [ -z "$fpr" ] || ! is_approver "$fpr"; then
+    reject "tag $name is not a signed annotated tag by a release approver (ds release creates it)."
+    return
+  fi
+  tag_name=$(git cat-file tag "$2" | sed -n 's/^tag //p' | head -n 1)
+  if [ "$tag_name" != "$name" ]; then
+    reject "the tag object is named ${tag_name:-(none)} but would be published as $name; push it under its own name."
+    return
+  fi
+  target=$(git rev-parse --verify -q "$2^{commit}")
+  if [ -z "$target" ] || ! is_public "$target"; then
+    reject "tag $name does not point at a public commit (only commits on $remote main can be tagged)."
+  fi
+}
+
+dev_ref() { # $1 = local ref, $2 = local sha, $3 = remote ref, $4 = remote sha
+  if ! printf '%s\n' "$3" | grep -Eq '^refs/heads/(main|(feature|fix|hotfix)/T-[0-9]{3,}-[A-Za-z0-9._-]+)$'; then
+    reject "$remote only takes main and feature|fix|hotfix/T-NNN-* branches, not $3."
+    return
+  fi
+  [ "$2" = "$zero" ] && return # deleting a task branch: nothing to scan
+  if [ "$1" != "$3" ]; then
+    reject "push $1 to $remote under its own name, not as $3."
+    return
+  fi
+  if ! command -v gitleaks >/dev/null 2>&1; then
+    reject "gitleaks not found; install it (winget install Gitleaks.Gitleaks) before pushing to $remote."
+    return
+  fi
+  known_tip "$4" "$3" || return
+  # a new branch: its whole history; remote-tracking refs are local and could be planted
+  if [ "$4" = "$zero" ]; then range="$2"; else range="$4..$2"; fi
+  if ! git rev-list --count "$range" >/dev/null 2>&1; then
+    reject "cannot resolve the commits for $3 ($range); nothing was scanned."
+    return
+  fi
+  if ! gitleaks git --no-banner --redact --log-opts="$range" "$root" >&2; then
+    reject "gitleaks found secrets (or failed) in the commits for $3; nothing was pushed to $remote."
+  fi
+}
+
+# Read every ref first: a tag may point at the main commit pushed in the same push.
+updates=$(cat)
+pushed_main=$(printf '%s\n' "$updates" | awk '$3 == "refs/heads/main" { print $2; exit }')
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ -n "$remote_ref" ] || continue
+  case "$remote" in
+    origin)
+      case "$remote_ref" in
+        refs/heads/main) public_main "$local_sha" "$remote_sha" ;;
+        refs/tags/v*) public_tag "$remote_ref" "$local_sha" "$remote_sha" ;;
+        *) reject "$remote_ref is not pushed to origin: the public repo only takes main and v* tags from ds release." ;;
+      esac
+      ;;
+    dev)
+      dev_ref "$local_ref" "$local_sha" "$remote_ref" "$remote_sha"
+      ;;
+    *)
+      reject "pushing to $remote is not allowed: only origin (public, ds release) and dev (private handoff)."
+      ;;
+  esac
+done <<EOF
+$updates
+EOF
+exit $fail

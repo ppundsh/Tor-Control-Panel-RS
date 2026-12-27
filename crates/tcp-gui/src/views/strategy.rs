@@ -482,7 +482,7 @@ pub fn render(ui: &mut Ui, palette: &FluentPalette, p: StrategyViewParams<'_>) -
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
                 }
                 crate::views::monitor::OnionooDataState::Missing => {
-                    ui.horizontal_wrapped(|ui| {
+                    crate::reflow::wrapped_controls(ui, |ui| {
                         ui.label(RichText::new(crate::i18n::tr("gate.missing_picks")).size(12.5).color(palette.status_warn));
                         if fluent_flat_text_button(ui, palette, Id::new("strat_gate_retry"), Some("⬇"), crate::i18n::tr("gate.download")).clicked() {
                             action = Some(StrategyAction::NeedOnionoo(OnionooGate::Refine(cfg.strategy.refine)));

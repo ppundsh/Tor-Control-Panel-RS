@@ -1,6 +1,6 @@
 use crate::config::{
     is_fallback_dir_excluded, AppConfig, AutoBool, SocksOnionMode, ControlAuthMode, ExitPolicyMode,
-    FallbackDirSource, ServerMode, BUILTIN_FALLBACK_DIRS,
+    FallbackDirSource, ServerMode,
 };
 use crate::models::TorVersion;
 use crate::sanitize::{encode_torrc_value, validate_torrc_value, SanitizeError};
@@ -490,7 +490,7 @@ pub fn generate_torrc(
     // FallbackDirs
     if cfg.network.use_fallback_dirs {
         let candidates: Vec<&str> = match cfg.network.fallback_dirs_source {
-            FallbackDirSource::BuiltIn => BUILTIN_FALLBACK_DIRS.to_vec(),
+            FallbackDirSource::BuiltIn => crate::fallback_dirs::snapshot().lines.iter().map(String::as_str).collect(),
             FallbackDirSource::Custom => cfg.network.fallback_dirs.iter().map(String::as_str).collect(),
         };
         for fb in candidates {
@@ -500,6 +500,9 @@ pub fn generate_torrc(
             }
             b.push_raw("FallbackDir", trimmed)?;
         }
+    } else {
+        // Without this tor uses the list it is built with.
+        b.push_bool("UseDefaultFallbackDirs", false);
     }
 
     // Bridges & Pluggable Transports
@@ -1159,7 +1162,7 @@ mod tests {
         cfg.network.fallback_dirs_source = FallbackDirSource::BuiltIn;
         cfg.network.exclude_unsuitable_fallback_dirs = true;
         cfg.lists.use_exclude_nodes = true;
-        cfg.lists.exclude_nodes = vec!["$31EC3B9A38E197863647E7DBDE90771887C3E259".to_string()];
+        cfg.lists.exclude_nodes = vec!["$5E31D455EB9E6ED5429EC682156DC38A3EBD0E1E".to_string()];
 
         let builtin_torrc = generate_torrc(
             &cfg,
@@ -1170,8 +1173,10 @@ mod tests {
             Path::new(r"C:\TorPT"),
         )
         .unwrap();
-        assert!(!builtin_torrc.contains("5.42.82.205 orport=4242"));
-        assert!(builtin_torrc.contains("FallbackDir 5.182.86.212 orport=443"));
+        assert!(!builtin_torrc.contains("3.109.114.194 orport=9001"));
+        assert!(builtin_torrc.contains("FallbackDir 193.105.134.18 orport=9001"));
+        assert_eq!(builtin_torrc.matches("FallbackDir ").count(), 199);
+        assert!(!builtin_torrc.contains("UseDefaultFallbackDirs"));
 
         cfg.network.fallback_dirs_source = FallbackDirSource::Custom;
         cfg.network.fallback_dirs = vec![
@@ -1187,7 +1192,21 @@ mod tests {
         )
         .unwrap();
         assert!(custom_torrc.contains("FallbackDir 1.2.3.4 orport=9001"));
-        assert!(!custom_torrc.contains("5.182.86.212 orport=443"));
+        assert!(!custom_torrc.contains("193.105.134.18 orport=9001"));
+
+        // Nothing usable in the custom list: tor keeps the ones it is built with.
+        for (dirs, excluded) in [(vec![], vec![]), (cfg.network.fallback_dirs.clone(), vec![format!("${}", "A".repeat(40))])] {
+            let mut c = cfg.clone();
+            c.network.fallback_dirs = dirs;
+            c.lists.exclude_nodes = excluded;
+            let none = generate_torrc(&c, TorVersion::new(0, 4, 9, 17), Path::new(r"C:\TorData"), None, None, Path::new(r"C:\TorPT")).unwrap();
+            assert!(!none.contains("\nFallbackDir ") && !none.contains("UseDefaultFallbackDirs"));
+        }
+
+        // Switched off: none at all, not the ones tor is built with.
+        cfg.network.use_fallback_dirs = false;
+        let off = generate_torrc(&cfg, TorVersion::new(0, 4, 9, 17), Path::new(r"C:\TorData"), None, None, Path::new(r"C:\TorPT")).unwrap();
+        assert!(!off.contains("\nFallbackDir ") && off.contains("UseDefaultFallbackDirs 0"));
     }
 
     #[test]

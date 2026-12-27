@@ -137,3 +137,51 @@ fn bridge_cache_is_not_plain_text() {
     assert!(BridgeCache::load(&path).is_empty());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A file held open by another program: it can be read but not renamed or replaced.
+#[cfg(windows)]
+fn hold(path: &std::path::Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).share_mode(1).open(path).unwrap()
+}
+
+/// `secrets.dat` that cannot be decrypted nor renamed is still kept before a save.
+#[cfg(windows)]
+#[test]
+fn an_unreadable_file_in_use_is_kept() {
+    let d = tmp("held");
+    let settings = d.join("settings.toml");
+    let path = secrets::secrets_path(&settings);
+    std::fs::write(&path, b"damaged").unwrap();
+    let held = hold(&path);
+    let mut cfg = AppConfig::default();
+    cfg.secrets_status = secrets::load_into(&mut cfg, &settings);
+    drop(held);
+    let secrets::SecretsStatus::Unreadable { kept, .. } = &cfg.secrets_status else { panic!("{:?}", cfg.secrets_status) };
+    assert_eq!(std::fs::read(kept).unwrap(), b"damaged");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Damaged templates and bridge queues are reported and kept, not just replaced.
+#[test]
+fn damaged_stores_are_reported_and_kept() {
+    use tcp_core::config::FilterTemplateStore;
+    let d = tmp("damaged");
+    let (t, q) = (d.join("templates.toml"), d.join("bridge_cache.toml"));
+    assert_eq!(FilterTemplateStore::load_resilient(&t).1, None);
+    assert_eq!(BridgeCache::load_resilient(&q).1, None);
+    std::fs::write(&t, "templates = [ broken").unwrap();
+    std::fs::write(&q, "damaged").unwrap();
+    let (mut store, why) = FilterTemplateStore::load_resilient(&t);
+    assert!(why.is_some());
+    store.save_atomic(&t).unwrap();
+    let (mut queue, why) = BridgeCache::load_resilient(&q);
+    assert!(why.is_some());
+    queue.save_atomic(&q).unwrap();
+    assert_eq!(std::fs::read(secrets::broken_path(&t)).unwrap(), b"templates = [ broken");
+    assert_eq!(std::fs::read(secrets::broken_path(&q)).unwrap(), b"damaged");
+    // The new files are fine again.
+    assert_eq!(FilterTemplateStore::load_resilient(&t).1, None);
+    assert_eq!(BridgeCache::load_resilient(&q).1, None);
+    let _ = std::fs::remove_dir_all(&d);
+}

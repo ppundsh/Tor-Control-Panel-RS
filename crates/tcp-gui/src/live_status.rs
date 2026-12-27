@@ -2,6 +2,33 @@
 //! network liveness, guard changes and the relay's own state (server mode).
 
 
+/// A program is named again for refused connections only after this long.
+const REFUSED_REPEAT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Programs named lately for sending Tor traffic through Tor.
+#[derive(Default)]
+pub struct RefusedSources(std::collections::HashMap<String, std::time::Instant>);
+
+impl RefusedSources {
+    /// Log line naming the program behind a refused connection; none when the same
+    /// program was named a moment ago. `program`: its shown name, empty when
+    /// unknown; `addr`: the application's end of the connection.
+    pub fn log_line(&mut self, program: &str, addr: &str, now: std::time::Instant) -> Option<String> {
+        self.0.retain(|_, at| now.saturating_duration_since(*at) < REFUSED_REPEAT);
+        if self.0.contains_key(program) {
+            return None;
+        }
+        self.0.insert(program.to_string(), now);
+        let text = if program.is_empty() {
+            crate::trf!("log.tor_over_tor.unknown", addr = addr)
+        } else {
+            crate::trf!("log.tor_over_tor.source", app = program, addr = addr)
+        };
+        // Shown with the level of Tor's own warning, so both pass the same filter.
+        Some(format!("[warn] {text}"))
+    }
+}
+
 /// How serious an alert is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertLevel {
@@ -273,6 +300,23 @@ impl TorLiveStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_program_is_not_named_again_at_once() {
+        use std::time::{Duration, Instant};
+        let (mut r, t0) = (RefusedSources::default(), Instant::now());
+        let line = r.log_line("a.exe", "127.0.0.1:5000", t0).unwrap();
+        assert!(line.starts_with("[warn] ") && line.contains("a.exe") && line.contains("127.0.0.1:5000"), "{line}");
+        assert_eq!(r.log_line("a.exe", "127.0.0.1:5001", t0 + Duration::from_secs(29)), None);
+        // A program that tries again every minute is named every time, also when the
+        // events arrive a little less than a minute apart.
+        assert!(r.log_line("a.exe", "127.0.0.1:5001", t0 + Duration::from_millis(59_970)).is_some());
+        // Another program, and one that is not known, have a line of their own.
+        assert!(r.log_line("b.exe", "127.0.0.1:5002", t0).is_some());
+        let unknown = r.log_line("", "127.0.0.1:5003", t0).unwrap();
+        assert!(unknown.contains("127.0.0.1:5003") && !unknown.contains('{'), "{unknown}");
+        assert!(r.log_line("a.exe", "127.0.0.1:5004", t0 + Duration::from_secs(120)).is_some());
+    }
 
     fn a(k: &str, v: &str) -> (String, String) {
         (k.to_string(), v.to_string())

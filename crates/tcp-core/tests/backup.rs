@@ -91,7 +91,7 @@ fn full_profile(d: &Path) -> AppConfig {
     std::fs::write(keys.join("fam.secret_family_key"), b"family-secret").unwrap();
     std::fs::write(keys.join("fam.public_family_id"), b"family-public-id\n").unwrap();
     let tpl = FilterTemplate { name: "zqx-template".into(), exclude_nodes: vec!["{ru}".into()], ..Default::default() };
-    FilterTemplateStore { templates: vec![tpl] }.save_atomic(&d.join(FILTER_TEMPLATES_FILE)).unwrap();
+    FilterTemplateStore::from(vec![tpl]).save_atomic(&d.join(FILTER_TEMPLATES_FILE)).unwrap();
     let spare = CachedBridge { line: SPARE.into(), added_unix: 1, failures: 0 };
     BridgeCache { entries: vec![spare], ..Default::default() }.save_atomic(&d.join(BRIDGE_CACHE_FILE)).unwrap();
     let mut builtin = BuiltinBridgesCache { fetched_unix: 5, route: "tor".into(), ..Default::default() };
@@ -499,4 +499,19 @@ fn hostile_backups() {
     assert!(backup::open(&other, PW).is_err());
     assert!(spent < std::time::Duration::from_secs(20), "{spent:?}");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Keys the backup holds but that are not valid are reported, not skipped in silence.
+#[test]
+fn invalid_client_keys_are_reported() {
+    let d = tmp("bad_keys");
+    let mut cfg = full_profile(&d);
+    let good = cfg.onion_auth_keys.len();
+    cfg.onion_auth_keys.push(OnionAuthKey { onion_id: "a".repeat(56), ..Default::default() });
+    let text = backup::export(&cfg, &d, &[Item::ClientAuth], PW).unwrap();
+    let b = backup::open(&text, PW).unwrap();
+    let mut dst = AppConfig::default();
+    let report = backup::apply(&b, &[Item::ClientAuth], Mode::Replace, &mut dst, &d);
+    assert_eq!(dst.onion_auth_keys.len(), good);
+    assert!(report[0].1.as_ref().unwrap_err().starts_with("1 of "), "{report:?}");
 }

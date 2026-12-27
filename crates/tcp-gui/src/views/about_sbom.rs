@@ -21,12 +21,12 @@ pub fn render_about_sbom(
 
     // Project license
     fluent_card(ui, palette, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        crate::reflow::wrapped_controls(ui, |ui| {
             ui.label(RichText::new(crate::i18n::tr("sbom.project_license")).strong().size(15.0));
-            ui.label(
-                RichText::new(format!("{} v{} · {}", crate::APP_NAME, env!("CARGO_PKG_VERSION"), env!("CARGO_PKG_LICENSE")))
-                    .color(palette.text_secondary),
-            );
+            let size = egui::TextStyle::Body.resolve(ui.style()).size;
+            let button_w = crate::widgets::flat_button_width(ui, Some("🌐"), crate::i18n::tr("sbom.view_license_text"));
+            let note = format!("{} v{} · {}", crate::APP_NAME, env!("CARGO_PKG_VERSION"), env!("CARGO_PKG_LICENSE"));
+            crate::widgets::heading_note(ui, &note, size, palette.text_secondary, button_w);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if fluent_flat_text_button(ui, palette, Id::new("license_open_btn"), Some("🌐"), crate::i18n::tr("sbom.view_license_text"))
                     .clicked()
@@ -51,7 +51,7 @@ pub fn render_about_sbom(
         ui.label(RichText::new(crate::i18n::tr("sbom.external_components_tor_expert_bundle")).strong().size(15.0));
         ui.add_space(6.0);
         for ext in externals {
-            ui.horizontal(|ui| {
+            crate::reflow::wrapped(ui, |ui| {
                 let col = if ext.exists { palette.status_ok } else { palette.text_secondary };
                 ui.colored_label(col, if ext.exists { "✔" } else { "○" });
                 ui.strong(&ext.name);
@@ -59,12 +59,7 @@ pub fn render_about_sbom(
                 ui.label(RichText::new(&ext.role).color(palette.text_secondary));
             });
             if ext.exists {
-                ui.label(
-                    RichText::new(format!("   SHA-256: {}", ext.sha256))
-                        .monospace()
-                        .size(11.5)
-                        .color(palette.text_secondary),
-                );
+                crate::ident::label(ui, palette, &format!("   SHA-256: {}", ext.sha256), 11.5, palette.text_secondary);
             }
         }
     });
@@ -88,20 +83,9 @@ pub fn render_about_sbom(
         let bg_slot = ui.painter().add(egui::Shape::Noop);
         let head = ui.vertical(|ui| {
             let mut btn_hovered = false;
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(crate::trf!(
-                        "sbom.compiled_rust_components_sbom_crates",
-                        a0 = crates.len()
-                    ))
-                    .strong()
-                    .size(15.0),
-                )
-                .on_hover_text(crate::trf!(
-                    "sbom.crate_list_scope",
-                    target = crate::sbom::SBOM_TARGET
-                ));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            crate::widgets::trailing_row(
+                ui,
+                |ui| {
                     let (r, _) =
                         ui.allocate_exact_size(egui::vec2(28.0, 20.0), egui::Sense::hover());
                     crate::motion::paint_morph_chevron(
@@ -138,8 +122,22 @@ pub fn render_about_sbom(
                             }
                         }
                     }
-                });
-            });
+                },
+                |ui| {
+                ui.add(egui::Label::new(
+                    RichText::new(crate::trf!(
+                        "sbom.compiled_rust_components_sbom_crates",
+                        a0 = crates.len()
+                    ))
+                    .strong()
+                    .size(15.0),
+                ).wrap())
+                .on_hover_text(crate::trf!(
+                    "sbom.crate_list_scope",
+                    target = crate::sbom::SBOM_TARGET
+                ))
+                },
+            );
             if !export_status.is_empty() {
                 ui.colored_label(palette.accent, export_status.as_str());
             }
@@ -231,7 +229,15 @@ pub fn render_about_sbom(
             .collect();
 
         let sbom_h = remaining_viewport_height(ui, 32.0, 240.0);
-        let sbom_w = ui.available_width().max(640.0);
+        let avail_w = ui.available_width();
+        egui::ScrollArea::horizontal()
+            .id_salt("sbom_crates_hscroll")
+            .max_width(avail_w)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+        let sbom_w = avail_w.max(640.0);
+        ui.set_min_width(sbom_w);
+        ui.set_max_width(sbom_w);
         let desc_w = (sbom_w - (170.0 + 80.0 + 150.0 + 150.0) - 4.0 * ui.spacing().item_spacing.x - 18.0)
             .max(140.0);
         TableBuilder::new(ui)
@@ -295,6 +301,7 @@ pub fn render_about_sbom(
                     row.col(|ui| { anim.paint(ui, ri, keys[ri], |ui| { ui.label(&c.description); });
 });
                 });
+            });
             });
         });
     });

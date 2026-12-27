@@ -2,7 +2,7 @@
 //! control port): which are switched on to happen automatically, and which are made
 //! only when the user asks. The GUI's outbound center lists them from here.
 
-use crate::config::{AppConfig, MoatRouteMode, OnionooRoute, ServerMode};
+use crate::config::{AppConfig, FallbackDirSource, MoatRouteMode, OnionooRoute, ServerMode};
 
 /// How a connection leaves this computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +33,8 @@ pub enum Feature {
     NodeDetails,
     /// Scheduled update of the built-in bridges from Moat.
     BuiltinBridgesAuto,
+    /// Scheduled update of the built-in fallback directories.
+    FallbackDirsAuto,
     /// Asks Moat for bridges when tor cannot connect.
     ConnectAssist,
     /// Downloads site icons of the address book.
@@ -46,6 +48,8 @@ pub enum Feature {
     AppUpdateManual,
     /// Moat: built-in bridges, recommended settings, bridge map.
     MoatManual,
+    /// The official list of fallback directories.
+    FallbackDirsManual,
     /// Address book: icons, site status, official .onion detection.
     AddressBookTools,
     /// Server self-check: directory authorities and the public address.
@@ -76,6 +80,12 @@ fn scan_allowed(cfg: &AppConfig) -> bool {
     !cfg.network.use_bridges || cfg.scanner.allow_scan_with_bridges
 }
 
+/// The built-in fallback directories are in use and updated by themselves.
+pub fn fallback_update_on(cfg: &AppConfig) -> bool {
+    let n = &cfg.network;
+    n.fallback_auto_update && n.use_fallback_dirs && n.fallback_dirs_source == FallbackDirSource::BuiltIn
+}
+
 /// Features switched on to connect without being asked, in display order.
 pub fn automatic(cfg: &AppConfig) -> Vec<Entry> {
     let g = &cfg.general;
@@ -87,6 +97,7 @@ pub fn automatic(cfg: &AppConfig) -> Vec<Entry> {
         (g.app_update.daily, Feature::AppUpdateDaily, Route::Tor),
         (g.enable_onionoo_api, Feature::NodeDetails, onionoo),
         (cfg.network.moat_auto_update, Feature::BuiltinBridgesAuto, Route::Tor),
+        (fallback_update_on(cfg), Feature::FallbackDirsAuto, Route::Tor),
         (cfg.network.connect_assist && cfg.server.mode == ServerMode::None, Feature::ConnectAssist, Route::Meek),
         (cfg.bookmark_icons_auto, Feature::SiteIconsAuto, Route::Tor),
         (s.auto_scan_new_nodes && (s.enable_detect_alive || s.enable_ping_measure) && scan_allowed(cfg), Feature::RelayScanAuto, Route::Direct),
@@ -105,6 +116,7 @@ pub fn on_request(cfg: &AppConfig) -> Vec<Entry> {
         Entry { feature: Feature::TorVersionManual, route: version },
         Entry { feature: Feature::AppUpdateManual, route: Route::Tor },
         Entry { feature: Feature::MoatManual, route: moat_route(cfg) },
+        Entry { feature: Feature::FallbackDirsManual, route: Route::Tor },
         Entry { feature: Feature::AddressBookTools, route: Route::Tor },
         Entry { feature: Feature::ServerCheck, route: Route::Direct },
     ];
@@ -128,7 +140,13 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(
             features(&automatic(&cfg)),
-            [Feature::TorVersionAfterConnect, Feature::NodeDetails, Feature::BuiltinBridgesAuto, Feature::ConnectAssist]
+            [
+                Feature::TorVersionAfterConnect,
+                Feature::NodeDetails,
+                Feature::BuiltinBridgesAuto,
+                Feature::FallbackDirsAuto,
+                Feature::ConnectAssist
+            ]
         );
         assert!(automatic(&cfg).iter().all(|e| e.route != Route::Direct), "nothing direct by default");
         assert!(features(&on_request(&cfg)).contains(&Feature::RelayScanManual));
@@ -140,6 +158,15 @@ mod tests {
         cfg.general.check_tor_updates_on_connect = false;
         cfg.general.enable_onionoo_api = false;
         cfg.network.moat_auto_update = false;
+        let updates = |c: &AppConfig| features(&automatic(c)).contains(&Feature::FallbackDirsAuto);
+        assert!(updates(&cfg));
+        cfg.network.fallback_dirs_source = FallbackDirSource::Custom;
+        assert!(!updates(&cfg));
+        cfg.network.fallback_dirs_source = FallbackDirSource::BuiltIn;
+        cfg.network.use_fallback_dirs = false;
+        assert!(!updates(&cfg));
+        cfg.network.use_fallback_dirs = true;
+        cfg.network.fallback_auto_update = false;
         cfg.network.connect_assist = false;
         assert!(automatic(&cfg).is_empty());
 

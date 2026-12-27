@@ -212,6 +212,12 @@ pub struct BridgeCache {
     pub entries: Vec<CachedBridge>,
     #[serde(default)]
     pub health: std::collections::BTreeMap<String, BridgeHealth>,
+    /// Unix seconds when each fallback directory (by fingerprint) was first recorded.
+    #[serde(default)]
+    pub fallback_added: std::collections::BTreeMap<String, i64>,
+    /// The file could not be read and has no copy yet: the next save makes one first.
+    #[serde(skip)]
+    pub keep_first: bool,
 }
 
 impl BridgeCache {
@@ -304,6 +310,24 @@ impl BridgeCache {
             }
         }
         dirty
+    }
+
+    /// Records the fallback directories in `lines` that are new, now, and forgets those
+    /// that are gone. Returns `true` when something changed.
+    pub fn sync_fallback_dirs<'a>(&mut self, lines: impl IntoIterator<Item = &'a str>) -> bool {
+        let now = crate::clock::unix_now();
+        let current: std::collections::BTreeMap<String, i64> = lines
+            .into_iter()
+            .filter_map(crate::config::fallback_dir_fingerprint)
+            .map(|fp| {
+                let fp = fp.to_ascii_uppercase();
+                let at = self.fallback_added.get(&fp).copied().filter(|t| *t > 0).unwrap_or(now);
+                (fp, at)
+            })
+            .collect();
+        let changed = current != self.fallback_added;
+        self.fallback_added = current;
+        changed
     }
 
     /// Replaces the entire spare queue from edited bridge lines, preserving existing `added_unix`
@@ -453,21 +477,38 @@ impl BridgeCache {
         true
     }
 
-    /// Loads the cache, silently discarding invalid lines. A missing file is an empty cache.
+    /// Loads the cache, silently discarding invalid lines. A missing file is an empty
+    /// cache, and so is one that cannot be read.
     pub fn load(path: &Path) -> Self {
-        let Ok(meta) = fs::metadata(path) else {
-            return Self::default();
+        Self::read(path).unwrap_or_default()
+    }
+
+    /// Like [`Self::load`], but keeps a file that cannot be read as `<name>.broken` and
+    /// returns the reason.
+    pub fn load_resilient(path: &Path) -> (Self, Option<String>) {
+        match Self::read(path) {
+            Ok(cache) => (cache, None),
+            Err(e) => {
+                let keep_first = crate::secrets::keep_broken(path).is_err();
+                (Self { keep_first, ..Self::default() }, Some(e))
+            }
+        }
+    }
+
+    fn read(path: &Path) -> Result<Self, String> {
+        let meta = match fs::metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            r => r.map_err(|e| e.to_string())?,
         };
         if meta.len() > MAX_BRIDGE_FILE_BYTES * 4 {
-            return Self::default();
+            return Err(format!("file too large ({} bytes)", meta.len()));
         }
-        let Ok(data) = fs::read(path) else {
-            return Self::default();
-        };
         // Bridge addresses are private, so the file is protected like `secrets.dat`;
-        // anything else (a text file of an earlier version) is an empty queue.
-        let text = String::from_utf8(crate::secrets::unprotect_blob(&data).unwrap_or_default()).unwrap_or_default();
-        toml::from_str::<Self>(&text).unwrap_or_default().cleaned()
+        // anything else (a text file of an earlier version) is refused.
+        let data = crate::secrets::unprotect_blob(&fs::read(path).map_err(|e| e.to_string())?)?;
+        let text = String::from_utf8(data).map_err(|_| "not a text file".to_string())?;
+        // The parser's message would quote the line, which may hold a bridge.
+        toml::from_str::<Self>(&text).map(Self::cleaned).map_err(|_| "unknown format".to_string())
     }
 
     /// Without invalid or repeated lines, at most [`MAX_BRIDGE_LINES`].
@@ -487,13 +528,17 @@ impl BridgeCache {
         cache
     }
 
-    pub fn save_atomic(&self, path: &Path) -> Result<(), BridgeFileError> {
+    pub fn save_atomic(&mut self, path: &Path) -> Result<(), BridgeFileError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let text =
             toml::to_string_pretty(self).map_err(|e| BridgeFileError::Serde(e.to_string()))?;
         let data = crate::secrets::protect_blob(text.as_bytes()).map_err(std::io::Error::other)?;
+        if self.keep_first && path.exists() {
+            crate::secrets::keep_broken(path)?;
+        }
+        self.keep_first = false;
         crate::secrets::write_atomic(path, &data)?;
         Ok(())
     }
@@ -725,6 +770,38 @@ mod tests {
         assert_eq!(after.last_fail_unix, before.last_fail_unix);
         assert_eq!(after.added_unix, before.added_unix);
         assert!(!c.reset_fail_streaks(&lines));
+    }
+}
+
+#[cfg(test)]
+mod fallback_dir_tests {
+    use super::*;
+
+    const A: &str = "5.42.82.205 orport=4242 id=31EC3B9A38E197863647E7DBDE90771887C3E259";
+    const B: &str = "5.182.86.212 orport=443 id=8b31226353e33a49d43a0140f05aa056337e8578";
+
+    #[test]
+    fn fallback_directories_keep_the_date_they_were_added() {
+        let mut c = BridgeCache::default();
+        assert!(c.sync_fallback_dirs([A, "not a line"]));
+        assert_eq!(c.fallback_added.len(), 1);
+        c.fallback_added.values_mut().for_each(|t| *t = 1000);
+        assert!(c.sync_fallback_dirs([A, B, A]));
+        assert_eq!(c.fallback_added["31EC3B9A38E197863647E7DBDE90771887C3E259"], 1000);
+        assert!(c.fallback_added["8B31226353E33A49D43A0140F05AA056337E8578"] > 1000);
+        assert!(!c.sync_fallback_dirs([B, A]));
+        assert!(c.sync_fallback_dirs([B]));
+        assert_eq!(c.fallback_added.len(), 1);
+    }
+
+    #[test]
+    fn a_cache_with_dates_is_read_back() {
+        let mut c = BridgeCache::default();
+        c.sync_fallback_dirs([A, B]);
+        c.record_health("fp:x", true);
+        let text = toml::to_string(&c).unwrap();
+        assert_eq!(toml::from_str::<BridgeCache>(&text).unwrap(), c);
+        assert_eq!(toml::from_str::<BridgeCache>("entries = []").unwrap(), BridgeCache::default());
     }
 }
 

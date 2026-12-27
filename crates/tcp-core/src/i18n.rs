@@ -10,6 +10,7 @@ use std::sync::RwLock;
 pub const CORE_TEXTS: &[(&str, &str, &str)] = &[
     ("core.tools.cached_public_ip_note", "（使用 {hours} 小時 {mins} 分前記錄的公開 IP；Tor 重新啟動後暫時還不知道自己的位址）", " (using the public IP recorded {hours} h {mins} min ago; Tor does not know its address yet after the restart)"),
     ("core.metrics.could_not_get_valid_40_character", "無法取得有效 40 碼 HEX 指紋", "Could not get a valid 40-character hex fingerprint"),
+    ("core.fallback_dirs.not_a_list", "取得的內容不是完整的備用目錄清單", "The answer is not a complete list of fallback directories"),
     ("core.metrics.failed_connect_onionoo", "連線 Onionoo 失敗: {e}", "Failed to connect to Onionoo: {e}"),
     ("core.metrics.failed_parse_onionoo_json", "Onionoo JSON 解析失敗: {e}", "Failed to parse Onionoo JSON: {e}"),
     ("core.metrics.failed_read_onionoo_batch_response", "讀取 Onionoo 批次回應失敗: {e}", "Failed to read the Onionoo batch response: {e}"),

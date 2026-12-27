@@ -9,6 +9,7 @@ pub mod update;
 pub mod update_core;
 pub mod clock;
 pub mod config;
+pub mod fallback_dirs;
 pub mod favicon;
 pub mod control;
 pub mod i18n;

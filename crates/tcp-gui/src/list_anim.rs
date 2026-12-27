@@ -267,19 +267,23 @@ pub fn switch_motion(t: f32, dir: f32, slide: f32) -> (Vec2, f32) {
 
 /// Content that is replaced by a switch (segmented control, menu): the new content
 /// slides in from the side of the chosen option while the old content slides out
-/// the other way. Call [`SwitchSlide::end`] after adding the content.
+/// the other way; when it was longer, the place it took closes meanwhile. Call
+/// [`SwitchSlide::end`] after adding the content.
 pub struct SwitchSlide {
     shift: Shift,
     shapes_id: Id,
     top: f32,
     clip: Rect,
     /// The old content, progress and direction while it leaves.
-    ghost: Option<(Arc<Vec<ClippedShape>>, f32, f32)>,
+    ghost: Option<(Look, f32, f32)>,
 }
+
+/// Content as drawn, and its height.
+type Look = (Arc<Vec<ClippedShape>>, f32);
 
 /// State kept between frames: chosen option, start of the switch, direction, and
 /// the old content.
-type SwitchState = (i32, f64, f32, Option<Arc<Vec<ClippedShape>>>);
+type SwitchState = (i32, f64, f32, Option<Look>);
 
 impl SwitchSlide {
     pub fn begin(ui: &mut egui::Ui, id: Id, order: i32) -> Self {
@@ -289,7 +293,7 @@ impl SwitchSlide {
         let (prev, start, dir, ghost) =
             ui.ctx().data(|d| d.get_temp::<SwitchState>(sid)).unwrap_or((order, f64::MIN, 1.0, None));
         let (start, dir, ghost) = if prev != order {
-            let last = ui.ctx().data(|d| d.get_temp::<Arc<Vec<ClippedShape>>>(shapes_id));
+            let last = ui.ctx().data(|d| d.get_temp::<Look>(shapes_id));
             (now, if order < prev { -1.0 } else { 1.0 }, last)
         } else {
             (start, dir, ghost)
@@ -312,8 +316,13 @@ impl SwitchSlide {
         let layer = self.shift.layer;
         let shapes = Arc::new(self.shift.end_collect(ui));
         let id = self.shapes_id;
-        ui.ctx().data_mut(|d| d.insert_temp(id, shapes));
-        if let Some((old, t, dir)) = self.ghost {
+        let height = (ui.cursor().top() - self.top).max(0.0);
+        ui.ctx().data_mut(|d| d.insert_temp::<Look>(id, (shapes, height)));
+        if let Some(((old, old_height), t, dir)) = self.ghost {
+            let extra = (old_height - height).max(0.0) * (1.0 - crate::motion::ease_in_out(t));
+            if extra > 0.0 {
+                ui.add_space(extra);
+            }
             let bottom = ui.min_rect().bottom().max(self.top);
             let area = Rect::from_x_y_ranges(self.clip.x_range(), self.top..=bottom).intersect(self.clip);
             let (off, alpha) = ghost_motion(t, dir, switch_slide_len(self.clip), 0.0);
@@ -386,7 +395,7 @@ mod tests {
         let ghost = || {
             ctx.data(|d| d.get_temp::<SwitchState>(id.with("switch_slide")))
                 .and_then(|st| st.3)
-                .map(|g| g.len())
+                .map(|g| g.0.len())
         };
         frame(0.0, 0, "built-in");
         assert_eq!(ghost(), None);
@@ -394,6 +403,37 @@ mod tests {
         assert!(ghost().is_some_and(|n| n > 0), "old content kept while leaving");
         frame(1.0 + DURATION + 0.01, 1, "custom");
         assert_eq!(ghost(), None, "dropped once the switch is over");
+    }
+
+    #[test]
+    fn the_place_of_longer_old_content_closes_smoothly() {
+        let ctx = egui::Context::default();
+        let id = Id::new("t_switch_h");
+        // Height taken in a frame: 200 points of content, or none.
+        let frame = |time: f64, order: i32| {
+            let mut h = 0.0;
+            let input = egui::RawInput { time: Some(time), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let top = ui.cursor().top();
+                    let s = SwitchSlide::begin(ui, id, order);
+                    if order == 1 {
+                        ui.allocate_space(Vec2::new(100.0, 200.0));
+                    }
+                    s.end(ui);
+                    h = ui.cursor().top() - top;
+                });
+            });
+            h
+        };
+        let full = frame(0.0, 1);
+        assert!(full >= 200.0);
+        let steps: Vec<f32> = (0..=4).map(|i| frame(1.0 + DURATION * f64::from(i) / 4.0, 0)).collect();
+        assert!(steps[0] > 190.0, "{steps:?}");
+        assert!(steps.windows(2).all(|w| w[1] < w[0]), "{steps:?}");
+        assert!(steps[4] < 1.0, "{steps:?}");
+        // Back to the longer content: at once, its rows slide in.
+        assert_eq!(frame(3.0, 1), full);
     }
 
     #[test]

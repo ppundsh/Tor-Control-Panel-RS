@@ -35,6 +35,7 @@ const PAGE_CONTENT_WIDTH_KEY: &str = "tcp_page_content_max_w";
 
 pub fn set_page_content_width(ctx: &egui::Context, width: f32) {
     ctx.data_mut(|d| d.insert_temp(Id::new(PAGE_CONTENT_WIDTH_KEY), width.max(200.0)));
+    crate::reflow::set_width(ctx, width);
 }
 
 pub fn page_content_width(ctx: &egui::Context) -> Option<f32> {
@@ -65,15 +66,26 @@ pub fn fluent_card(ui: &mut Ui, palette: &FluentPalette, add_contents: impl FnOn
             .layout(egui::Layout::top_down(egui::Align::Min)),
         |ui| {
             ui.set_max_width(outer_w);
-            Frame::NONE
-                .fill(palette.bg_card)
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_width(inner_w);
-                    ui.set_max_width(inner_w);
-                    add_contents(ui);
-                });
+            let page_top = ui
+                .ctx()
+                .data(|d| d.get_temp::<(f32, egui::Rect)>(Id::new(PAGE_SCROLL_ORIGIN_KEY)))
+                .map_or_else(|| ui.max_rect().top(), |(top, _)| top);
+            crate::reflow::card(
+                ui,
+                page_top,
+                |ui| {
+                    Frame::NONE
+                        .inner_margin(Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            add_contents(ui);
+                        })
+                        .response
+                        .rect
+                },
+                |rect| egui::Shape::rect_filled(rect, CornerRadius::same(8), palette.bg_card),
+            );
         },
     );
 }
@@ -87,6 +99,7 @@ pub fn fluent_toggle(ui: &mut Ui, palette: &FluentPalette, checked: &mut bool, l
         (50.0 + lw + 22.0).min(ui.available_width().max(40.0))
     };
     let desired_size = vec2(desired_w, 26.0);
+    let start = crate::reflow::begin(ui);
     let (rect, row_resp) = ui.allocate_exact_size(desired_size, Sense::hover());
 
     let pill_w = 40.0;
@@ -111,7 +124,7 @@ pub fn fluent_toggle(ui: &mut Ui, palette: &FluentPalette, checked: &mut bool, l
             .layout_no_wrap(label.to_string(), egui::FontId::proportional(14.0), palette.text_primary)
             .size()
             .x;
-        note_row_title(ui, rect, pos2(rect.left() + 50.0 + lw, ink_center_y(ui, label, 14.0, rect.center().y)));
+        note_row_title(ui, rect.with_min_x(rect.left() + 46.0), pos2(rect.left() + 50.0 + lw, ink_center_y(ui, label, 14.0, rect.center().y)));
         search_note(ui, label, rect);
     }
 
@@ -148,6 +161,7 @@ pub fn fluent_toggle(ui: &mut Ui, palette: &FluentPalette, checked: &mut bool, l
         }
     }
 
+    crate::reflow::end(ui, pill_id, start, rect);
     pill_resp.on_hover_cursor(egui::CursorIcon::PointingHand).union(row_resp)
 }
 
@@ -213,6 +227,7 @@ pub fn fluent_checkbox(ui: &mut Ui, palette: &FluentPalette, checked: &mut bool,
     let font_id = egui::FontId::proportional(14.0);
     let text_w = ui.fonts(|f| f.layout_no_wrap(label.to_string(), font_id.clone(), palette.text_primary).size().x);
     let desired_size = vec2((28.0 + text_w + 6.0).min(ui.available_width()), 24.0);
+    let start = crate::reflow::begin(ui);
     let (rect, mut resp) = ui.allocate_exact_size(desired_size, Sense::click());
     if resp.clicked() && !clicked_help_mark(ui, &resp) {
         *checked = !*checked;
@@ -240,6 +255,7 @@ pub fn fluent_checkbox(ui: &mut Ui, palette: &FluentPalette, checked: &mut bool,
         );
     }
 
+    crate::reflow::end(ui, resp.id, start, rect);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -405,6 +421,7 @@ pub fn fluent_dropdown_icons<T: PartialEq + Clone>(
     let eff_w = width.max(selected_galley.size().x + 40.0 + icon_w);
 
     let popup_id = id.with("popup");
+    let start = crate::reflow::begin(ui);
     let (rect, resp) = ui.allocate_exact_size(vec2(eff_w, 28.0), Sense::click());
     if resp.clicked() {
         ui.memory_mut(|m| m.toggle_popup(popup_id));
@@ -442,6 +459,7 @@ pub fn fluent_dropdown_icons<T: PartialEq + Clone>(
             palette.text_secondary,
         );
     }
+    crate::reflow::end(ui, id, start, rect);
 
     let sel_idx = options.iter().position(|(v, _)| v == current).unwrap_or(0);
     let max_label_w = options
@@ -663,6 +681,45 @@ pub fn trailing_row<R>(
     .inner
 }
 
+/// One row of widgets in the middle of the available width. The row's width is known only
+/// once it was laid out, so the first frame is laid out twice.
+pub fn centered_row(ui: &mut Ui, id: Id, add: impl FnOnce(&mut Ui)) {
+    let known: Option<f32> = ui.ctx().data(|d| d.get_temp(id));
+    let pad = ((ui.available_width() - known.unwrap_or(0.0)) * 0.5).max(0.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(pad);
+        let w = ui.horizontal(add).response.rect.width();
+        if known.is_none_or(|k| (k - w).abs() > 0.5) {
+            ui.ctx().data_mut(|d| d.insert_temp(id, w));
+            ui.ctx().request_discard("centred row");
+        }
+    });
+}
+
+/// Text on the left, controls centred on its height at the right end. The text wraps
+/// before the controls, whose width is remembered from the previous frame.
+pub fn text_and_controls(ui: &mut Ui, id: Id, text: impl FnOnce(&mut Ui), controls: impl FnOnce(&mut Ui)) {
+    let w_id = id.with("controls_w");
+    let known: Option<f32> = ui.ctx().data(|d| d.get_temp(w_id));
+    ui.horizontal(|ui| {
+        let text_w = (ui.available_width() - known.unwrap_or(80.0) - 2.0 * ui.spacing().item_spacing.x).max(80.0);
+        ui.vertical(|ui| {
+            ui.set_max_width(text_w);
+            text(ui);
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let right = ui.max_rect().right();
+            controls(ui);
+            let w = (right - ui.cursor().right()).max(0.0);
+            if known.is_none_or(|k| (k - w).abs() > 0.5) {
+                ui.ctx().data_mut(|d| d.insert_temp(w_id, w));
+                ui.ctx().request_repaint();
+            }
+        });
+    });
+}
+
 /// A labelled value with a copy button: the label and the button share the first
 /// line, the value wraps below at the full width (long keys and addresses never push
 /// the button out of the dialog).
@@ -700,10 +757,10 @@ pub fn copy_field(ui: &mut Ui, palette: &FluentPalette, id: egui::Id, label: &st
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(
-                egui::Label::new(egui::RichText::new(value).monospace().size(12.0))
-                    .wrap_mode(egui::TextWrapMode::Wrap),
-            );
+            let color = ui.visuals().text_color();
+            let max_w = ui.available_width();
+            let (job, cut) = crate::ident::fitted(ui, palette, value, egui::FontId::monospace(12.0), color, max_w);
+            ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap).selectable(!cut));
         });
     ui.add_space(10.0);
 }
@@ -712,6 +769,7 @@ pub fn row_label_hint(ui: &mut Ui, palette: &FluentPalette, text: &str, hint: &s
     let font_id = egui::FontId::proportional(13.5);
     let galley = ui.painter().layout_no_wrap(text.to_string(), font_id, palette.text_primary);
     let w = galley.size().x + 22.0 + ROW_TEXT_INSET;
+    let start = crate::reflow::begin(ui);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
     search_note(ui, text, rect);
     let tw = galley.size().x;
@@ -721,6 +779,7 @@ pub fn row_label_hint(ui: &mut Ui, palette: &FluentPalette, text: &str, hint: &s
         ui.painter().galley(pos2(rect.left() + ROW_TEXT_INSET, top), galley, palette.text_primary);
         paint_help_mark(ui.painter(), mark, resp.hovered());
     }
+    crate::reflow::end(ui, resp.id, start, rect);
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     pinned_hint(ui.ctx(), resp.id, rect, hint);
     if !hint_is_pinned(ui.ctx(), resp.id) {
@@ -971,7 +1030,15 @@ pub fn pinned_hint(ctx: &egui::Context, id: Id, click_rect: egui::Rect, text: &s
             }
         }
     }
-    if open {
+    // It steps back while the explanation of something else lies over it.
+    let covered = open && {
+        let mine = ctx.data(|d| d.get_temp::<egui::Rect>(area_id));
+        tip_areas(ctx)
+            .into_iter()
+            .filter(|i| *i != area_id)
+            .any(|i| ctx.memory(|m| m.area_rect(i)).zip(mine).is_some_and(|(a, b)| a.intersects(b)))
+    };
+    if open && !covered {
         let resp = egui::Area::new(area_id)
             .order(egui::Order::Tooltip)
             .fixed_pos(click_rect.left_bottom() + vec2(0.0, 4.0))
@@ -994,6 +1061,59 @@ pub fn pinned_hint(ctx: &egui::Context, id: Id, click_rect: egui::Rect, text: &s
 /// Left inset of the text of a settings row: the same for rows with a switch and rows
 /// with a label followed by a dropdown, field or button, so their texts line up.
 pub const ROW_TEXT_INSET: f32 = 4.0;
+
+/// Secondary text after a heading on the same line. `reserve` px at the end of the line
+/// stay free for the controls there: a longer text is cut with "…" and shown in full on
+/// hover.
+pub fn heading_note(ui: &mut Ui, text: &str, font_size: f32, color: Color32, reserve: f32) {
+    let room = ui.available_size_before_wrap().x - reserve - ui.spacing().item_spacing.x;
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), egui::FontId::proportional(font_size), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(0.0));
+    let galley = ui.fonts(|f| f.layout_job(job));
+    // No room even for a few letters: nothing is drawn.
+    if galley.size().x > room {
+        return;
+    }
+    let cut = galley.elided;
+    let resp = ui.label(galley);
+    if cut {
+        resp.on_hover_text(text);
+    }
+}
+
+#[cfg(test)]
+mod heading_note_tests {
+    #[test]
+    fn a_note_leaves_the_end_of_the_row_free() {
+        let long = "Reported by Tor at 08:05:06 (updated every 10 s)";
+        for (row, whole) in [(436.0, false), (260.0, false), (900.0, true)] {
+            let ctx = egui::Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(row + 16.0, 300.0));
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let (mut end, mut free) = (0.0, 0.0);
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let right = ui.max_rect().right();
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Connection health and statistics").size(15.0));
+                        super::heading_note(ui, long, 12.0, egui::Color32::WHITE, 28.0);
+                        end = ui.min_rect().right();
+                        free = right - 28.0;
+                    });
+                });
+            });
+            let full = ctx.fonts(|f| f.layout_no_wrap(long.into(), egui::FontId::proportional(12.0), egui::Color32::WHITE).size().x);
+            assert!(end <= free, "{row}: {end} > {free}");
+            assert!(!whole || end >= full + 200.0, "{row}: {end}");
+        }
+    }
+}
+
+/// Width a [`row_label_sized`] takes.
+pub fn row_label_width(ui: &Ui, text: &str, font_size: f32) -> f32 {
+    let font_id = egui::FontId::proportional(font_size);
+    ui.painter().layout_no_wrap(text.to_string(), font_id, Color32::WHITE).size().x + 2.0 + ROW_TEXT_INSET
+}
 
 /// Vertically centered label with custom font size matching `28px` Fluent dropdown/control height.
 pub fn row_label_sized(ui: &mut Ui, palette: &FluentPalette, text: &str, font_size: f32) {
@@ -1022,6 +1142,7 @@ pub fn fluent_button(
     let font_id = egui::FontId::proportional(13.5);
     let galley = ui.painter().layout_no_wrap(label.to_string(), font_id, palette.text_primary);
     let w = (galley.size().x + 24.0).max(min_width);
+    let start = crate::reflow::begin(ui);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
     let hover_t = crate::motion::animate_bool_ease_in_out(ui.ctx(), id.with("h"), resp.hovered());
     if ui.is_rect_visible(rect) {
@@ -1042,6 +1163,7 @@ pub fn fluent_button(
             palette.text_primary,
         );
     }
+    crate::reflow::end(ui, id, start, rect);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -1057,6 +1179,7 @@ pub fn fluent_primary_button(
     let text_col = Color32::WHITE;
     let galley = ui.painter().layout_no_wrap(label.to_string(), font_id, text_col);
     let w = (galley.size().x + 24.0).max(min_width);
+    let start = crate::reflow::begin(ui);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
     let hover_t = crate::motion::animate_bool_ease_in_out(ui.ctx(), id.with("h"), resp.hovered());
     if ui.is_rect_visible(rect) {
@@ -1077,6 +1200,7 @@ pub fn fluent_primary_button(
             text_col,
         );
     }
+    crate::reflow::end(ui, id, start, rect);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -1185,6 +1309,38 @@ pub fn fluent_search_edit(ui: &mut Ui, palette: &FluentPalette, text: &mut Strin
     text_edit_impl(ui, palette, text, hint, false, true, width, height)
 }
 
+/// A 34 × 30 icon button of the window's shell: no fill at rest, a tint on hover.
+fn shell_icon_button(ui: &mut Ui, palette: &FluentPalette, paint: impl FnOnce(&egui::Painter, egui::Pos2)) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 30.0), Sense::click());
+    let hov = crate::motion::animate_bool_ease_in_out(ui.ctx(), resp.id.with("h"), resp.hovered());
+    if ui.is_rect_visible(rect) {
+        let c = palette.bg_control_hover;
+        let bg = crate::theme_win11::rgba(c.r(), c.g(), c.b(), (200.0 * hov) as u8);
+        ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+        paint(ui.painter(), rect.center());
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The menu button of the navigation pane; true when clicked. `closed`: it would open it.
+pub fn hamburger_button(ui: &mut Ui, palette: &FluentPalette, closed: bool) -> bool {
+    let tip = if closed { "app.update.expand_menu" } else { "app.update.collapse_menu" };
+    shell_icon_button(ui, palette, |p, c| {
+        for dy in [-4.5_f32, 0.0, 4.5] {
+            p.line_segment([c + vec2(-7.0, dy), c + vec2(7.0, dy)], Stroke::new(1.6_f32, palette.text_primary));
+        }
+    })
+    .on_hover_text(crate::i18n::tr(tip))
+    .clicked()
+}
+
+/// The title bar's search field folded into a button; true when clicked.
+pub fn title_search_button(ui: &mut Ui, palette: &FluentPalette) -> bool {
+    shell_icon_button(ui, palette, |p, c| paint_magnifier(p, c, palette.text_primary))
+        .on_hover_text(crate::i18n::tr("titlebar.search"))
+        .clicked()
+}
+
 /// Magnifier icon (Segoe Fluent "Search" shape): a ring with a handle to the lower right.
 fn paint_magnifier(p: &egui::Painter, center: egui::Pos2, col: Color32) {
     let ring = center + vec2(-1.5, -1.5);
@@ -1264,7 +1420,13 @@ fn text_edit_impl(
                 .frame(false)
                 .desired_width(te_w);
             if !hint.is_empty() {
-                te = te.hint_text(hint);
+                te = if search {
+                    // A hint longer than a narrow field ends in "…".
+                    let font = egui::TextStyle::Body;
+                    te.hint_text(egui::WidgetText::from(hint).into_galley(ui, Some(egui::TextWrapMode::Truncate), te_w, font))
+                } else {
+                    te.hint_text(hint)
+                };
             }
             if password && !revealed {
                 te = te.password(true);
@@ -1391,6 +1553,8 @@ fn fluent_dialog_inner(
     suppress_press_feedback(ctx, id);
 
     let screen = ctx.screen_rect();
+    // On a narrow window a wide dialog keeps a margin to the window's edges.
+    let width = width.min((screen.width() - 64.0).max(200.0));
     let backdrop_id = id.with("backdrop");
     let backdrop_resp = egui::Area::new(backdrop_id)
         .fixed_pos(screen.min)
@@ -1542,6 +1706,11 @@ pub fn fluent_confirm_dialog(
     result
 }
 
+/// Width of an edit row that its summary does not get: the inset, the button and the switch.
+pub fn edit_row_reserve(with_switch: bool) -> f32 {
+    ROW_TEXT_INSET + if with_switch { 132.0 } else { 76.0 }
+}
+
 /// Win11 Settings summary row with an "Edit" button on the right.
 #[allow(clippy::too_many_arguments)]
 fn fluent_setting_edit_row_inner(
@@ -1556,7 +1725,7 @@ fn fluent_setting_edit_row_inner(
 ) -> bool {
     let mut clicked = false;
     let row_w = ui.available_width().max(160.0);
-    let right_reserve = if enabled_opt.is_some() { 132.0 } else { 76.0 };
+    let right_reserve = edit_row_reserve(enabled_opt.is_some()) - ROW_TEXT_INSET;
     // A locked switch only shows the state: the row and its button stay usable.
     let is_enabled = locked || enabled_opt.as_ref().is_none_or(|b| **b);
     Frame::NONE
@@ -1580,27 +1749,30 @@ fn fluent_setting_edit_row_inner(
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui.set_max_width(text_max_w);
-                            let tr = ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(title)
-                                        .size(13.5)
-                                        .color(palette.text_primary),
-                                )
-                                .wrap(),
-                            );
+                            let tr = ui
+                                .scope(|ui| {
+                                    // Room for the "?" after a title that wraps.
+                                    ui.set_max_width(text_max_w - 20.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(title)
+                                                .size(13.5)
+                                                .color(palette.text_primary),
+                                        )
+                                        .wrap(),
+                                    )
+                                })
+                                .inner;
                             let line_h = ui.fonts(|f| f.row_height(&egui::FontId::proportional(13.5)));
                             let y = ink_center_y(ui, title, 13.5, tr.rect.top() + line_h * 0.5);
                             note_row_title(ui, tr.rect, pos2(tr.rect.right(), y));
                             search_note(ui, title, tr.rect);
                             if !summary.is_empty() {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(summary)
-                                            .size(12.0)
-                                            .color(palette.text_secondary),
-                                    )
-                                    .wrap(),
-                                );
+                                let (job, cut) = crate::ident::fitted(ui, palette, summary, egui::FontId::proportional(12.0), palette.text_secondary, text_max_w);
+                                let r = ui.add(egui::Label::new(job).wrap());
+                                if cut {
+                                    r.on_hover_text(summary);
+                                }
                             }
                         },
                     );
@@ -1719,6 +1891,7 @@ pub fn fluent_setting_expandable_toggle_row(
     let pill_hover_t = crate::motion::animate_bool_ease_in_out(ui.ctx(), pill_id.with("h"), pill_hovered);
     let row_hover_t = crate::motion::animate_bool_ease_in_out(ui.ctx(), id.with("row_h"), row_hovered);
     let exp_t = crate::motion::spring_bool(ui.ctx(), id.with("exp_anim"), expanded);
+    let title_end;
     {
         let tw = ui
             .painter()
@@ -1726,7 +1899,7 @@ pub fn fluent_setting_expandable_toggle_row(
             .size()
             .x;
         let ty = if row_title_has_subtitle(rect) { rect.center().y - 8.0 } else { rect.center().y };
-        note_row_title(ui, rect, pos2(rect.left() + 4.0 + tw, ink_center_y(ui, title, 13.5, ty)));
+        title_end = pos2(rect.left() + 4.0 + tw, ink_center_y(ui, title, 13.5, ty));
         search_note(ui, title, rect);
     }
 
@@ -1787,13 +1960,16 @@ pub fn fluent_setting_expandable_toggle_row(
                 egui::FontId::proportional(13.5),
                 palette.text_primary,
             );
-            p.text(
-                pos2(rect.left() + 4.0, rect.center().y + 10.0),
-                Align2::LEFT_CENTER,
-                sub,
-                egui::FontId::proportional(12.0),
-                palette.text_secondary,
-            );
+            let max_w = (pill_rect.left() - rect.left() - 12.0).max(40.0);
+            let mut job = egui::text::LayoutJob::simple_singleline(sub.to_string(), egui::FontId::proportional(12.0), palette.text_secondary);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+            let g = p.layout_job(job);
+            let cut = g.elided;
+            p.galley(pos2(rect.left() + 4.0, rect.center().y + 10.0 - g.size().y * 0.5), g, palette.text_secondary);
+            // Below the title, which may have an explanation of its own.
+            if cut && ui.rect_contains_pointer(rect.with_min_y(rect.center().y)) {
+                row_resp.clone().outer_tip(sub);
+            }
         } else {
             p.text(
                 pos2(rect.left() + 4.0, rect.center().y),
@@ -1837,16 +2013,18 @@ pub fn fluent_setting_expandable_toggle_row(
         Frame::NONE
             .fill(Color32::TRANSPARENT)
             .inner_margin(Margin {
-                left: 28,
-                right: 4,
-                top: 4,
+                left: 0,
+                right: 0,
+                top: 8,
                 bottom: 8,
             })
             .show(ui, |ui| {
-                ui.set_width((row_w - 32.0).max(120.0));
+                ui.set_width(row_w);
                 add_subcard(ui);
             });
     });
+    // After the contents, whose rows note titles of their own.
+    note_row_title(ui, rect, title_end);
     if bottom_divider {
         fluent_card_divider(ui, palette);
     }
@@ -1956,7 +2134,7 @@ pub struct SlidePopupResponse {
 
 const POPUP_BACKDROP_FRAME_KEY: &str = "tcp_popup_backdrop_frame";
 
-fn mark_popup_backdrop_active(ctx: &egui::Context) {
+pub fn mark_popup_backdrop_active(ctx: &egui::Context) {
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| d.insert_temp(Id::new(POPUP_BACKDROP_FRAME_KEY), pass));
 }
@@ -2389,21 +2567,29 @@ pub fn fluent_segmented(ui: &mut Ui, palette: &FluentPalette, id: Id, selected: 
     segmented_impl(ui, palette, id, selected, labels, true)
 }
 
+/// Full width of a [`fluent_segmented`] with these labels.
+pub fn segmented_width(ui: &Ui, labels: &[&str]) -> f32 {
+    let font = egui::FontId::proportional(13.0);
+    let text: f32 = labels
+        .iter()
+        .map(|l| ui.painter().layout_no_wrap((*l).to_string(), font.clone(), Color32::WHITE).size().x)
+        .sum();
+    text + 28.0 * labels.len() as f32 + 4.0
+}
+
 fn segmented_impl(ui: &mut Ui, palette: &FluentPalette, id: Id, selected: &mut usize, labels: &[&str], accent: bool) -> bool {
     let font = egui::FontId::proportional(13.0);
-    let pad_x = 14.0;
     let h = 28.0;
-    let widths: Vec<f32> = labels
+    let text_ws: Vec<f32> = labels
         .iter()
-        .map(|l| {
-            ui.painter()
-                .layout_no_wrap((*l).to_string(), font.clone(), palette.text_primary)
-                .size()
-                .x
-                + pad_x * 2.0
-        })
+        .map(|l| ui.painter().layout_no_wrap((*l).to_string(), font.clone(), palette.text_primary).size().x)
         .collect();
+    // Tighter padding when the row is narrower than the track.
+    let spare = ui.max_rect().width() - 4.0 - text_ws.iter().sum::<f32>();
+    let pad_x = (spare / (2 * labels.len().max(1)) as f32).clamp(6.0, 14.0);
+    let widths: Vec<f32> = text_ws.iter().map(|w| w + pad_x * 2.0).collect();
     let total: f32 = widths.iter().sum::<f32>() + 4.0;
+    let start = crate::reflow::begin(ui);
     let (rect, _) = ui.allocate_exact_size(vec2(total, h), Sense::hover());
     let mut changed = false;
     if ui.is_rect_visible(rect) {
@@ -2458,6 +2644,7 @@ fn segmented_impl(ui: &mut Ui, palette: &FluentPalette, id: Id, selected: &mut u
         }
         resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
+    crate::reflow::end(ui, id, start, rect);
     changed
 }
 
@@ -2493,6 +2680,172 @@ pub fn fluent_flat_text_button(
     fluent_flat_text_button_sized(ui, palette, id, icon, label, 13.5)
 }
 
+/// A flat button on a line of its own, whose text starts where the texts of the rows do
+/// ([`ROW_TEXT_INSET`]). Its padding reaches past the left edge of `ui`, without making
+/// `ui` wider.
+pub fn flat_text_button_line(ui: &mut Ui, palette: &FluentPalette, id: Id, label: &str) -> Response {
+    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+    let at = line.translate(vec2(ROW_TEXT_INSET - 10.0, 0.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    fluent_flat_text_button(&mut child, palette, id, None, label)
+}
+
+/// Width of a [`fluent_flat_text_button`].
+pub fn flat_button_width(ui: &Ui, icon: Option<&str>, label: &str) -> f32 {
+    match icon {
+        Some(ic) => (text_width(ui, &format!("{ic}  {label}"), 13.5) + 30.0).max(54.0),
+        None => (text_width(ui, label, 13.5) + 20.0).max(54.0),
+    }
+}
+
+/// Width of `text` on one line.
+pub fn text_width(ui: &Ui, text: &str, size: f32) -> f32 {
+    ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::proportional(size), Color32::WHITE).size().x
+}
+
+/// Starts a new line in a wrapped row when a flat button does not fit on the current
+/// one. Needed before `add_enabled_ui`, whose child does not wrap by itself.
+pub fn wrap_before_flat_button(ui: &mut Ui, icon: &str, label: &str) {
+    let text = ui.painter().layout_no_wrap(format!("{icon}  {label}"), egui::FontId::proportional(13.5), Color32::WHITE);
+    if ui.available_size_before_wrap().x < text.size().x + 30.0 {
+        ui.end_row();
+    }
+}
+
+/// Starts a new line in a wrapped row when controls `w` wide in all do not fit on the
+/// current one, so a label is not parted from its control. True if they fit.
+pub fn wrap_before(ui: &mut Ui, w: f32) -> bool {
+    let fits = ui.available_size_before_wrap().x >= w;
+    if !fits {
+        ui.end_row();
+    }
+    fits
+}
+
+/// A label with its control, or other widgets that belong together, in a wrapped row:
+/// they go to the next line as one item. Only when they are wider than a whole line do
+/// they wrap one by one. The width is known once they were laid out, so the first frame
+/// is laid out twice.
+pub fn row_group<R>(ui: &mut Ui, id: Id, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let known: Option<egui::Vec2> = ui.ctx().data(|d| d.get_temp(id));
+    if let Some(size) = known {
+        if size.x > ui.max_rect().width() + 0.5 {
+            return add(ui);
+        }
+        wrap_before(ui, size.x);
+    }
+    // The height is needed beforehand too: the row centres the group by it.
+    let space = vec2(ui.available_size_before_wrap().x, known.map_or(ui.spacing().interact_size.y, |s| s.y));
+    let r = crate::reflow::group(ui, id, false, |ui| {
+        let r = ui.allocate_ui_with_layout(space, egui::Layout::left_to_right(egui::Align::Center), add);
+        let rect = r.response.rect;
+        (r, rect)
+    });
+    let size = r.response.rect.size();
+    if known.is_none_or(|k| (k - size).abs().max_elem() > 0.5) {
+        ui.ctx().data_mut(|d| d.insert_temp(id, size));
+        ui.ctx().request_discard("row group");
+    }
+    r.inner
+}
+
+/// What stands between a text and the one before it on the same line.
+#[derive(Clone, Copy)]
+pub enum RowSep {
+    None,
+    Line,
+    Dot(Color32),
+}
+
+/// Short texts that belong together (a name and its value) in a wrapped row: they are not
+/// broken in the middle and go to the next line as one item, without the separator. Only
+/// texts longer than a whole line wrap like a paragraph. Returns the area of the texts.
+pub fn row_texts(ui: &mut Ui, sep: RowSep, texts: Vec<egui::WidgetText>) -> egui::Rect {
+    let gap = ui.spacing().item_spacing.x;
+    let texts: Vec<_> = texts
+        .into_iter()
+        .map(|t| {
+            let w = t.clone().into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body).size().x;
+            (t, w)
+        })
+        .collect();
+    let w = texts.iter().map(|(_, w)| w).sum::<f32>() + gap * texts.len().saturating_sub(1) as f32;
+    let whole = w <= ui.max_rect().width();
+    let sep_w = if matches!(sep, RowSep::None) { 0.0 } else { 6.0 + gap };
+    if !whole || wrap_before(ui, sep_w + w) {
+        match sep {
+            RowSep::None => {}
+            RowSep::Line => {
+                ui.separator();
+            }
+            RowSep::Dot(col) => {
+                ui.label(egui::RichText::new("·").size(12.5).color(col));
+            }
+        }
+    }
+    let id = ui.next_auto_id().with("texts");
+    let start = crate::reflow::begin(ui);
+    let mut area = egui::Rect::NOTHING;
+    for (t, _) in texts {
+        let label = egui::Label::new(t);
+        area = area.union(ui.add(if whole { label.extend() } else { label }).rect);
+    }
+    crate::reflow::end(ui, id, start, area);
+    area
+}
+
+/// The width a [`fluent_dropdown`] asked to be `width` wide takes while `selected` is
+/// chosen: long texts make it wider.
+pub fn dropdown_width(ui: &Ui, selected: &str, width: f32) -> f32 {
+    let text = ui.painter().layout_no_wrap(selected.to_owned(), egui::FontId::proportional(13.5), Color32::WHITE);
+    width.max(text.size().x + 40.0)
+}
+
+/// A small note at the current place of a row that does not wrap. Not drawn, and false
+/// returned, when the row has no room left for it.
+pub fn note_if_it_fits(ui: &mut Ui, palette: &FluentPalette, text: &str) -> bool {
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::proportional(12.0), palette.text_secondary);
+    let fits = galley.size().x <= ui.available_width();
+    if fits {
+        ui.label(galley);
+    }
+    fits
+}
+
+/// A note (such as a count) at the right end of a wrapped row; on a line of its own when
+/// what is before it leaves no room.
+pub fn trailing_note(ui: &mut Ui, palette: &FluentPalette, text: String) -> Response {
+    let w = ui.painter().layout_no_wrap(text.clone(), egui::FontId::proportional(12.5), Color32::WHITE).size().x;
+    if ui.available_size_before_wrap().x < w {
+        ui.end_row();
+    }
+    let id = ui.next_auto_id().with("note");
+    let start = crate::reflow::begin(ui);
+    let r = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.label(egui::RichText::new(text).size(12.5).color(palette.text_secondary))
+    })
+    .inner;
+    crate::reflow::end(ui, id, start, r.rect);
+    r
+}
+
+/// A table with resizable columns laid out for width `w`. The table remembers its column
+/// widths, which would overflow after the window became narrower: another `w` starts
+/// again from the initial widths.
+pub fn table_for_width<'a>(ui: &'a mut Ui, id_salt: &str, w: f32) -> egui_extras::TableBuilder<'a> {
+    let id = ui.id().with((id_salt, "laid_out_for"));
+    let changed = ui.data_mut(|d| {
+        let before: Option<f32> = d.get_temp(id);
+        d.insert_temp(id, w);
+        before.is_some_and(|b| (b - w).abs() > 0.5)
+    });
+    let table = egui_extras::TableBuilder::new(ui).id_salt(id_salt);
+    if changed {
+        table.reset();
+    }
+    table
+}
+
 /// Borderless Win11 flat button with customizable font size.
 pub fn fluent_flat_text_button_sized(
     ui: &mut Ui,
@@ -2513,6 +2866,7 @@ pub fn fluent_flat_text_button_sized(
     // extra room on the left keeps the icon inside the button (and off the field before it).
     let icon_pad = if has_icon { 10.0 } else { 0.0 };
     let w = (galley.size().x + 20.0 + icon_pad).max(54.0);
+    let start = crate::reflow::begin(ui);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
     let hover_t = crate::motion::animate_bool_ease_in_out(
         ui.ctx(),
@@ -2535,6 +2889,7 @@ pub fn fluent_flat_text_button_sized(
             palette.text_primary,
         );
     }
+    crate::reflow::end(ui, id, start, rect);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -2680,6 +3035,8 @@ pub fn search_note(ui: &Ui, label: &str, rect: egui::Rect) {
     ctx.request_repaint();
 }
 
+/// Remembers the title of the row just drawn: `row` from the left edge of the title on,
+/// and where the title ends.
 fn note_row_title(ui: &Ui, row: egui::Rect, title_end: egui::Pos2) {
     let clip = ui.clip_rect();
     ui.ctx()
@@ -2689,7 +3046,7 @@ fn note_row_title(ui: &Ui, row: egui::Rect, title_end: egui::Pos2) {
 /// Vertical centre of the drawn glyphs of a one-line `text` whose line box is centred
 /// on `y`. Chinese glyphs sit higher in the line box than Latin ones, so the "?" mark
 /// is placed on the glyphs, not on the box.
-fn ink_center_y(ui: &Ui, text: &str, size: f32, y: f32) -> f32 {
+pub(crate) fn ink_center_y(ui: &Ui, text: &str, size: f32, y: f32) -> f32 {
     let g = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(size), Color32::WHITE);
     let b = g.mesh_bounds;
     if b.is_finite() && b.height() > 0.0 {
@@ -2743,6 +3100,9 @@ pub fn paint_help_mark(painter: &egui::Painter, center: egui::Pos2, hovered: boo
 /// after the row title (for rows drawn by the setting-row widgets in this module).
 pub trait HelpHint {
     fn help(self, text: impl Into<egui::WidgetText>) -> Response;
+    /// `on_hover_text` for a row whose parts have explanations of their own: not shown
+    /// while one of those is (egui opens both when the pointer rests on such a part).
+    fn outer_tip(self, text: impl Into<egui::WidgetText>) -> Response;
 }
 
 impl HelpHint for Response {
@@ -2762,8 +3122,39 @@ impl HelpHint for Response {
                 pinned_hint(&self.ctx, self.id.with("help"), mark_rect, text.text());
             }
         }
+        // Over the title and its mark only: the row's switch and buttons have their own
+        // explanations, or none.
+        if let Some((row, end, _)) = noted.filter(|(row, ..)| self.rect.intersects(*row)) {
+            let title = egui::Rect::from_x_y_ranges(row.left()..=end.x + 19.0, row.y_range().expand(4.0));
+            if self.ctx.pointer_hover_pos().is_some_and(|p| title.contains(p)) {
+                let mut at = self.clone();
+                at.rect = egui::Rect::from_x_y_ranges(title.x_range(), self.rect.y_range());
+                at.outer_tip(text);
+            }
+            return self;
+        }
+        self.outer_tip(text)
+    }
+
+    fn outer_tip(self, text: impl Into<egui::WidgetText>) -> Response {
+        let own = egui::next_tooltip_id(&self.ctx, self.id);
+        if tip_areas(&self.ctx).into_iter().any(|id| id != own) {
+            if self.hovered() {
+                self.ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            return self;
+        }
         self.on_hover_text(text)
     }
+}
+
+/// The explanations on screen (this frame's, and the last one's).
+fn tip_areas(ctx: &egui::Context) -> Vec<Id> {
+    ctx.memory(|m| m.areas().visible_layer_ids())
+        .into_iter()
+        .filter(|l| l.order == egui::Order::Tooltip)
+        .map(|l| l.id)
+        .collect()
 }
 
 /// Win11 Expander row without a toggle: clicking the row shows / hides its sub-card.
@@ -3330,6 +3721,180 @@ mod popup_tests {
         let opt_b = egui::pos2(trig_pos.x, trig_pos.y + 28.0);
         click_at(&ctx, &mut time, opt_b, |ctx| draw_ui(ctx, &mut current, &mut trigger_rect));
         assert_eq!(current, "B", "popup item must be clickable with a restored layer order");
+    }
+
+    #[test]
+    fn a_trailing_note_never_covers_what_is_before_it() {
+        let ctx = egui::Context::default();
+        let palette = test_palette();
+        let mut time = 0.0_f64;
+        for before_w in [100.0, 330.0, 380.0, 395.0] {
+            let (mut before, mut note) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+            run_frame(&ctx, &mut time, vec![], |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui(egui::vec2(400.0, 100.0), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            before = ui.allocate_exact_size(egui::vec2(before_w, 28.0), egui::Sense::hover()).0;
+                            note = super::trailing_note(ui, &palette, "Available: 12".into()).rect;
+                        });
+                    });
+                });
+            });
+            assert!(!before.intersects(note), "{before_w}: {before:?} {note:?}");
+        }
+    }
+
+    #[test]
+    fn the_width_of_a_dropdown_is_known_before_it_is_drawn() {
+        let palette = test_palette();
+        for text in ["On", "Incremental update every 12 hours"] {
+            let (mut told, mut drawn) = (0.0, 0.0);
+            in_wrapped_row(0.0, |ui| {
+                told = super::dropdown_width(ui, text, 170.0);
+                let left = ui.cursor().left();
+                super::fluent_dropdown(ui, &palette, egui::Id::new("dd"), &mut 1, &[(1, text)], 170.0);
+                drawn = ui.min_rect().right() - left;
+            });
+            assert!((told - drawn).abs() < 0.5, "{text}: {told} {drawn}");
+        }
+    }
+
+    #[test]
+    fn a_note_is_left_out_when_it_would_cover_the_text_before_it() {
+        let palette = test_palette();
+        for (before_w, fits) in [(100.0, true), (330.0, false)] {
+            let ctx = egui::Context::default();
+            let mut time = 0.0_f64;
+            let mut shown = !fits;
+            run_frame(&ctx, &mut time, vec![], |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(400.0, 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.allocate_exact_size(egui::vec2(before_w, 28.0), egui::Sense::hover());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            shown = super::note_if_it_fits(ui, &palette, "Lists: entry 0 | exit 0");
+                        });
+                    });
+                });
+            });
+            assert_eq!(shown, fits, "{before_w}");
+        }
+    }
+
+    #[test]
+    fn a_label_stays_on_the_line_of_its_control() {
+        let ctx = egui::Context::default();
+        let mut time = 0.0_f64;
+        for (before_w, same_line) in [(100.0, true), (240.0, true), (290.0, false), (340.0, false), (395.0, false)] {
+            let (mut before, mut label, mut control) = (egui::Rect::NOTHING, egui::Rect::NOTHING, egui::Rect::NOTHING);
+            run_frame(&ctx, &mut time, vec![], |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui(egui::vec2(400.0, 100.0), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            before = ui.allocate_exact_size(egui::vec2(before_w, 28.0), egui::Sense::hover()).0;
+                            super::wrap_before(ui, 40.0 + ui.spacing().item_spacing.x + 100.0);
+                            let mut item = |w| ui.allocate_exact_size(egui::vec2(w, 28.0), egui::Sense::hover()).0;
+                            label = item(40.0);
+                            control = item(100.0);
+                        });
+                    });
+                });
+            });
+            assert_eq!(label.top(), control.top(), "{before_w}");
+            assert_eq!(label.top() == before.top(), same_line, "{before_w}");
+        }
+    }
+
+    /// Lays out `add` in a wrapped row 400 wide, after an item `before_w` wide.
+    fn in_wrapped_row(before_w: f32, mut add: impl FnMut(&mut egui::Ui)) -> egui::Rect {
+        let ctx = egui::Context::default();
+        let mut time = 0.0_f64;
+        let mut row = egui::Rect::NOTHING;
+        for _ in 0..2 {
+            run_frame(&ctx, &mut time, vec![], |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui(egui::vec2(400.0, 100.0), |ui| {
+                        let r = ui.horizontal_wrapped(|ui| {
+                            ui.allocate_exact_size(egui::vec2(before_w, 28.0), egui::Sense::hover());
+                            add(ui);
+                        });
+                        row = r.response.rect;
+                    });
+                });
+            });
+        }
+        row
+    }
+
+    #[test]
+    fn a_group_goes_to_the_next_line_as_one_item() {
+        for (before_w, same_line) in [(100.0, true), (240.0, true), (290.0, false), (340.0, false), (395.0, false)] {
+            let (mut label, mut control) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+            let row = in_wrapped_row(before_w, |ui| {
+                super::row_group(ui, egui::Id::new("grp"), |ui| {
+                    label = ui.allocate_exact_size(egui::vec2(40.0, 28.0), egui::Sense::hover()).0;
+                    control = ui.allocate_exact_size(egui::vec2(100.0, 28.0), egui::Sense::hover()).0;
+                });
+            });
+            assert_eq!(label.top(), control.top(), "{before_w}");
+            assert_eq!(label.top() == row.top(), same_line, "{before_w}");
+            assert!(row.width() <= 400.5, "{before_w}: {row:?}");
+        }
+    }
+
+    #[test]
+    fn a_group_wider_than_a_line_still_wraps() {
+        let (mut first, mut last) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+        let row = in_wrapped_row(10.0, |ui| {
+            super::row_group(ui, egui::Id::new("grp"), |ui| {
+                first = ui.allocate_exact_size(egui::vec2(250.0, 28.0), egui::Sense::hover()).0;
+                last = ui.allocate_exact_size(egui::vec2(250.0, 28.0), egui::Sense::hover()).0;
+            });
+        });
+        assert!(last.top() > first.top() && row.width() <= 400.5, "{first:?} {last:?} {row:?}");
+    }
+
+    #[test]
+    fn texts_of_a_wrapped_row_are_not_broken_in_the_middle() {
+        for before_w in [100.0, 250.0, 300.0, 340.0, 380.0] {
+            let mut texts = egui::Rect::NOTHING;
+            let row = in_wrapped_row(before_w, |ui| {
+                texts = super::row_texts(ui, super::RowSep::Line, vec!["Circuits:".into(), "three of three".into()]);
+            });
+            assert!(texts.height() < 20.0, "{before_w}: {texts:?}");
+            let below = texts.top() > row.top() + 20.0;
+            assert_eq!(below, before_w >= 250.0, "{before_w}: {texts:?}");
+        }
+        // A paragraph uses the whole width and still wraps.
+        let long = "word ".repeat(60);
+        let row = in_wrapped_row(10.0, |ui| {
+            super::row_texts(ui, super::RowSep::None, vec![long.as_str().into()]);
+        });
+        assert!(row.width() <= 400.5 && row.height() > 40.0, "{row:?}");
+    }
+
+    #[test]
+    fn a_table_gives_up_its_old_column_widths_when_it_gets_narrower() {
+        let ctx = egui::Context::default();
+        let mut time = 0.0_f64;
+        let mut used = 0.0;
+        for w in [700.0, 700.0, 300.0, 300.0] {
+            run_frame(&ctx, &mut time, vec![], |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui(egui::vec2(w, 200.0), |ui| {
+                        let col = egui_extras::Column::initial(w * 0.5 - 20.0).at_least(40.0).clip(true);
+                        let table = super::table_for_width(ui, "narrowing", w).resizable(true).columns(col, 2);
+                        table.header(20.0, |mut h| {
+                            used = 0.0;
+                            for _ in 0..2 {
+                                h.col(|ui| used += ui.max_rect().width());
+                            }
+                        })
+                        .body(|_| {});
+                    });
+                });
+            });
+            assert!(used <= w && used > w * 0.7, "{used} in {w}");
+        }
     }
 
     /// A side flyout registered on the same backdrop (like the exit-country "more" flyout)
@@ -3964,6 +4529,47 @@ mod morph_tip_tests {
 mod fold_body_tests {
     use super::*;
 
+    #[test]
+    fn a_button_line_does_not_widen_its_card() {
+        let ctx = egui::Context::default();
+        let palette = FluentPalette::from_system(crate::platform::SystemTheme { dark_mode: true, accent_rgb: [0, 120, 212] });
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (left, right) = (ui.max_rect().left(), ui.max_rect().right());
+                let r = flat_text_button_line(ui, &palette, Id::new("t_line"), "copy");
+                assert!(r.rect.left() < left);
+                assert_eq!((ui.min_rect().left(), ui.min_rect().right()), (left, right));
+            });
+        });
+    }
+
+    /// The "?" of an open row belongs to that row, also when rows with titles of their
+    /// own are inside it.
+    #[test]
+    fn an_open_row_keeps_its_own_help_mark() {
+        let ctx = egui::Context::default();
+        let palette = FluentPalette::from_system(crate::platform::SystemTheme { dark_mode: true, accent_rgb: [0, 120, 212] });
+        let id = Id::new("t_exp");
+        fold_set(&ctx, &fold_key(id.with("expanded")), true);
+        for frame in 0..40 {
+            let input = egui::RawInput { time: Some(frame as f64 * 0.05), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let top = ui.cursor().top();
+                    let mut inside = false;
+                    let mut on = true;
+                    fluent_setting_expandable_toggle_row(ui, &palette, id, &mut on, "outer", None, false, false, |ui| {
+                        inside = true;
+                        fluent_setting_edit_row(ui, &palette, Id::new("t_in"), "inner", "", "edit");
+                    });
+                    let (row, ..) = ui.ctx().data(|d| d.get_temp::<(egui::Rect, egui::Pos2, egui::Rect)>(Id::new(ROW_TITLE_KEY))).unwrap();
+                    assert!((row.top() - top).abs() < 1.0, "{row:?}");
+                    assert!(frame < 39 || inside);
+                });
+            });
+        }
+    }
+
     /// Contents keep one id whether the body is folding or settled, so the state
     /// they keep (column widths of a table) does not switch while folding.
     #[test]
@@ -3992,5 +4598,91 @@ mod fold_body_tests {
         let shown: Vec<Id> = ids.into_iter().flatten().collect();
         assert!(shown.len() >= 4);
         assert!(shown.iter().all(|x| *x == shown[0]), "{shown:?}");
+    }
+}
+
+#[cfg(test)]
+mod tip_tests {
+    use super::*;
+
+    /// The texts' owners are irrelevant here: how many explanations are open while the
+    /// pointer rests on the spot `at` picks from the rects `add` returns.
+    fn open_tips(add: impl Fn(&mut Ui, &FluentPalette) -> egui::Pos2) -> usize {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+        let palette = FluentPalette::from_system(crate::platform::SystemTheme { dark_mode: true, accent_rgb: [200, 90, 40] });
+        let mut at = pos2(0.0, 0.0);
+        let mut open = 0;
+        for i in 0..12 {
+            let input = egui::RawInput {
+                time: Some(f64::from(i)),
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))),
+                events: if i < 3 { vec![egui::Event::PointerMoved(at)] } else { vec![] },
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| at = add(ui, &palette));
+                open = ctx.memory(|m| m.areas().visible_layer_ids()).iter().filter(|l| l.order == egui::Order::Tooltip).count();
+            });
+        }
+        open
+    }
+
+    fn list_row(ui: &mut Ui, palette: &FluentPalette) -> egui::Rect {
+        let r = ui
+            .scope(|ui| fluent_setting_status_edit_row(ui, palette, Id::new("row"), "Entry nodes", "(none)", "Manage", true))
+            .response;
+        let rect = r.rect;
+        r.help("What the list does");
+        rect
+    }
+
+    #[test]
+    fn a_switch_does_not_open_the_explanation_of_its_title() {
+        assert_eq!(open_tips(|ui, p| list_row(ui, p).left_top() + vec2(20.0, 20.0)), 1, "title");
+        // The locked switch has an explanation of its own: only that one.
+        assert_eq!(open_tips(|ui, p| list_row(ui, p).right_center() - vec2(126.0, 0.0)), 1, "locked switch");
+        assert_eq!(open_tips(|ui, p| list_row(ui, p).right_center() - vec2(50.0, 0.0)), 0, "button");
+        let toggle = |ui: &mut Ui, p: &FluentPalette| {
+            let mut on = true;
+            let r = fluent_setting_toggle_row(ui, p, &mut on, "Safe logging");
+            let rect = r.rect;
+            r.help("Explanation");
+            rect
+        };
+        assert_eq!(open_tips(|ui, p| toggle(ui, p).left_center() + vec2(20.0, 0.0)), 1, "title");
+        assert_eq!(open_tips(|ui, p| toggle(ui, p).right_center() - vec2(50.0, 0.0)), 0, "switch");
+        assert_eq!(open_tips(|ui, p| toggle(ui, p).center()), 0, "empty space");
+        let compact = |ui: &mut Ui, p: &FluentPalette| {
+            let mut on = true;
+            let r = fluent_toggle(ui, p, &mut on, "Update automatically");
+            let rect = r.rect;
+            r.help("Explanation");
+            rect
+        };
+        assert_eq!(open_tips(|ui, p| compact(ui, p).left_center() + vec2(20.0, 0.0)), 0, "compact switch");
+        assert_eq!(open_tips(|ui, p| compact(ui, p).left_center() + vec2(70.0, 0.0)), 1, "compact title");
+    }
+
+    #[test]
+    fn a_row_and_what_is_in_it_do_not_explain_themselves_together() {
+        let nested = |outer_only: bool| {
+            open_tips(move |ui, _| {
+                let mut inner = egui::Rect::NOTHING;
+                let r = ui
+                    .horizontal(|ui| {
+                        let l = ui.add(egui::Label::new("inner").sense(Sense::hover()));
+                        inner = l.rect;
+                        l.on_hover_text("inner tip");
+                        ui.add_space(200.0);
+                    })
+                    .response;
+                let end = r.rect.right_center() - vec2(20.0, 0.0);
+                r.outer_tip("outer tip");
+                if outer_only { end } else { inner.center() }
+            })
+        };
+        assert_eq!(nested(false), 1);
+        assert_eq!(nested(true), 1);
     }
 }

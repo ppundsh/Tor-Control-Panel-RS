@@ -125,6 +125,7 @@ impl FluentPalette {
         };
         visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
         ctx.set_visuals(visuals);
+        ctx.all_styles_mut(|s| s.spacing.scroll.bar_width = crate::shell_layout::SCROLL_BAR_W);
         ctx.style_mut(|s| {
             s.animation_time = 0.12;
         });
@@ -137,6 +138,10 @@ impl FluentPalette {
 
 /// Loads Windows system Segoe UI / Microsoft JhengHei UI so Traditional Chinese renders crisply.
 pub fn configure_win11_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(font_definitions());
+}
+
+fn font_definitions() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     let candidates = [
         r"C:\Windows\Fonts\msjh.ttc",
@@ -146,11 +151,11 @@ pub fn configure_win11_fonts(ctx: &egui::Context) {
         r"C:\Windows\Fonts\seguiemj.ttf",
     ];
     for (idx, path) in candidates.iter().enumerate() {
-        if let Ok(bytes) = std::fs::read(path) {
+        if let Some(bytes) = crate::platform::fonts::map_file(path) {
             let name = format!("win_font_{idx}");
             fonts
                 .font_data
-                .insert(name.clone(), egui::FontData::from_owned(bytes).into());
+                .insert(name.clone(), egui::FontData::from_static(bytes).into());
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
@@ -163,7 +168,20 @@ pub fn configure_win11_fonts(ctx: &egui::Context) {
                 .push(name);
         }
     }
-    ctx.set_fonts(fonts);
+    fonts
+}
+
+#[cfg(all(test, windows))]
+mod font_tests {
+    #[test]
+    fn system_fonts_are_not_copied_into_memory() {
+        let fonts = super::font_definitions();
+        let system: Vec<_> = fonts.font_data.iter().filter(|(k, _)| k.starts_with("win_font_")).collect();
+        assert!(!system.is_empty());
+        for (name, data) in system {
+            assert!(matches!(data.font, std::borrow::Cow::Borrowed(_)), "{name} is a copy");
+        }
+    }
 }
 
 /// Colour of the dormant state (status line, side bar dot; the tray icon's border uses

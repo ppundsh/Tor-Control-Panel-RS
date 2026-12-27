@@ -6,7 +6,7 @@ use crate::theme_win11::FluentPalette;
 use crate::views::settings::SettingsAction;
 use crate::views::{NavPage, SettingsSub};
 use crate::widgets::{fluent_card, fluent_card_divider, fluent_flat_text_button};
-use egui::{Id, Layout, RichText, Ui};
+use egui::{Id, RichText, Ui};
 use tcp_core::config::AppConfig;
 use tcp_core::outbound::{Entry, Feature, Route};
 
@@ -24,6 +24,8 @@ fn texts(f: Feature) -> (&'static str, &'static str) {
         Feature::AppUpdateManual => ("outbound.f.app_update_manual", "outbound.d.app_update"),
         Feature::NodeDetails => ("outbound.f.node_details", "outbound.d.onionoo"),
         Feature::BuiltinBridgesAuto => ("outbound.f.builtin_bridges", "outbound.d.moat"),
+        Feature::FallbackDirsAuto => ("outbound.f.fallback_dirs", "outbound.d.fallback_dirs"),
+        Feature::FallbackDirsManual => ("outbound.f.fallback_dirs_manual", "outbound.d.fallback_dirs"),
         Feature::ConnectAssist => ("outbound.f.connect_assist", "outbound.d.moat"),
         Feature::MoatManual => ("outbound.f.moat_manual", "outbound.d.moat"),
         Feature::SiteIconsAuto => ("outbound.f.site_icons", "outbound.d.sites"),
@@ -61,6 +63,7 @@ fn target(f: Feature, t: &Texts, cfg: &AppConfig) -> (NavPage, Option<SettingsSu
         Feature::BuiltinBridgesAuto => {
             (NavPage::Bridges, None, crate::trf!("settings.moat.auto_update", days = cfg.network.moat_update_days))
         }
+        Feature::FallbackDirsAuto | Feature::FallbackDirsManual => (NavPage::Lists, None, t.tog_fallback_dirs.to_string()),
         Feature::ConnectAssist => (NavPage::Bridges, None, tr("settings.assist.toggle").to_string()),
         Feature::MoatManual => (NavPage::Bridges, None, String::new()),
         Feature::SiteIconsAuto => (NavPage::General, Some(SettingsSub::Bookmarks), tr("bookmarks.icons_auto").to_string()),
@@ -85,7 +88,7 @@ fn feature_card(ui: &mut Ui, palette: &FluentPalette, entries: &[Entry], automat
     let empty = if empty.is_empty() { "" } else { tr(empty) };
     let mut clicked = None;
     fluent_card(ui, palette, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        crate::reflow::wrapped(ui, |ui| {
             crate::widgets::title_hint(ui, palette, title, 15.0, true, hint);
         });
         ui.add_space(4.0);
@@ -97,23 +100,25 @@ fn feature_card(ui: &mut Ui, palette: &FluentPalette, entries: &[Entry], automat
                 fluent_card_divider(ui, palette);
             }
             let (name, dest) = texts(e.feature);
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
+            crate::widgets::text_and_controls(
+                ui,
+                id.with(("row", i)),
+                |ui| {
                     ui.label(RichText::new(name).size(13.5).color(palette.text_primary));
                     let route = RichText::new(route_text(e.route)).size(12.0);
                     let route = if e.route == Route::Direct { route.color(palette.status_warn) } else { route.color(palette.text_secondary) };
-                    ui.horizontal_wrapped(|ui| {
+                    crate::reflow::wrapped(ui, |ui| {
                         ui.label(RichText::new(dest).size(12.0).color(palette.text_secondary));
                         ui.label(RichText::new("·").size(12.0).color(palette.text_secondary));
                         ui.label(route);
                     });
-                });
-                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                },
+                |ui| {
                     if fluent_flat_text_button(ui, palette, id.with(i), None, link).clicked() {
                         clicked = Some(e.feature);
                     }
-                });
-            });
+                },
+            );
         }
     });
     clicked

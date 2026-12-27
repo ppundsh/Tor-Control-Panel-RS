@@ -210,26 +210,26 @@ fn letter_icon(ui: &mut Ui, name: &str, size: f32) {
 }
 
 /// Address with the start and end of an onion id emphasised (what to compare against a
-/// trusted source; look-alike addresses usually share only the first characters).
+/// trusted source; look-alike addresses usually share only the first characters). The
+/// middle of the id is left out when the space asks for it.
 fn address_label(ui: &mut Ui, palette: &FluentPalette, address: &str) {
+    address_label_sized(ui, palette, address, 12.0, palette.accent);
+}
+
+/// [`address_label`] of another size; `plain` is the colour of an address without an id.
+fn address_label_sized(ui: &mut Ui, palette: &FluentPalette, address: &str, size: f32, plain: Color32) {
+    const ENDS: crate::ident::Ends = crate::ident::Ends { head: 8, tail: 6, mark_tail: true };
     let host = host_of(address).unwrap_or_default();
-    let Some(id) = onion_id(&host) else {
-        ui.add(egui::Label::new(RichText::new(address).size(12.0).color(palette.accent)).wrap().selectable(false));
+    let found = onion_id(&host).and_then(|id| address.to_ascii_lowercase().find(&id).map(|at| at..at + id.len()));
+    let Some(id) = found else {
+        ui.add(egui::Label::new(RichText::new(address).size(size).color(plain)).wrap().selectable(false));
         return;
     };
-    let Some(at) = address.to_ascii_lowercase().find(&id) else {
-        ui.add(egui::Label::new(RichText::new(address).size(12.0).color(palette.accent)).wrap().selectable(false));
-        return;
-    };
-    let mono = egui::FontId::monospace(12.0);
-    let strong = egui::TextFormat { font_id: mono.clone(), color: palette.accent, ..Default::default() };
-    let dim = egui::TextFormat { font_id: mono, color: palette.text_secondary, ..Default::default() };
-    let mut job = egui::text::LayoutJob::default();
-    job.append(&address[..at], 0.0, dim.clone());
-    job.append(&address[at..at + 8], 0.0, strong.clone());
-    job.append(&address[at + 8..at + 50], 0.0, dim.clone());
-    job.append(&address[at + 50..at + 56], 0.0, strong);
-    job.append(&address[at + 56..], 0.0, dim);
+    let mono = egui::FontId::monospace(size);
+    let shown = crate::ident::fit(address, &[id], ENDS, ui.available_width(), |s| {
+        ui.painter().layout_no_wrap(s.to_owned(), mono.clone(), Color32::WHITE).size().x
+    });
+    let job = crate::ident::job(&shown, &mono, palette.text_secondary, palette.accent);
     ui.add(egui::Label::new(job).wrap().selectable(false));
 }
 
@@ -281,7 +281,7 @@ pub fn render(ui: &mut Ui, palette: &FluentPalette, p: BookmarksViewParams<'_>) 
     ui.add_space(6.0);
 
     // Action bar (matches Hidden Services: borderless flat buttons outside the cards).
-    ui.horizontal_wrapped(|ui| {
+    crate::reflow::wrapped(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         if fluent_flat_text_button_sized(
             ui,
@@ -297,20 +297,22 @@ pub fn render(ui: &mut Ui, palette: &FluentPalette, p: BookmarksViewParams<'_>) 
         }
         let can_check = tor_running && !cfg.bookmarks.is_empty();
         let n = cfg.bookmarks.len();
-        ui.add_enabled_ui(can_check, |ui| {
-            if fluent_flat_text_button_sized(
-                ui,
-                palette,
-                Id::new("bm_check_all"),
-                Some("🔎"),
-                crate::i18n::tr("bookmarks.check_all"),
-                14.5,
-            )
-            .on_hover_text(crate::i18n::tr("bookmarks.check_hint"))
-            .clicked()
-            {
-                action = Some(BookmarkAction::CheckStatus((0..n).collect()));
-            }
+        crate::widgets::row_group(ui, Id::new("bm_check_all_grp"), |ui| {
+            ui.add_enabled_ui(can_check, |ui| {
+                if fluent_flat_text_button_sized(
+                    ui,
+                    palette,
+                    Id::new("bm_check_all"),
+                    Some("🔎"),
+                    crate::i18n::tr("bookmarks.check_all"),
+                    14.5,
+                )
+                .on_hover_text(crate::i18n::tr("bookmarks.check_hint"))
+                .clicked()
+                {
+                    action = Some(BookmarkAction::CheckStatus((0..n).collect()));
+                }
+            });
         });
         if matches!(cfg.book_lock, tcp_core::vault::BookLock::Open(_))
             && fluent_flat_text_button_sized(ui, palette, Id::new("bm_lock_now"), Some("🔒"), crate::i18n::tr("lock.lock_now"), 14.5)
@@ -657,7 +659,9 @@ pub fn render(ui: &mut Ui, palette: &FluentPalette, p: BookmarksViewParams<'_>) 
                                                                             ui.label(RichText::new("🧅").size(10.5));
                                                                         }
                                                                     });
-                                                                    if !b.address.is_empty() {
+                                                                    if is_onion(&host) {
+                                                                        address_label_sized(ui, palette, &b.address, 10.5, palette.text_secondary);
+                                                                    } else if !b.address.is_empty() {
                                                                         ui.add(
                                                                             egui::Label::new(
                                                                                 RichText::new(&b.address)
@@ -668,14 +672,7 @@ pub fn render(ui: &mut Ui, palette: &FluentPalette, p: BookmarksViewParams<'_>) 
                                                                         );
                                                                     }
                                                                     if !b.onion.is_empty() {
-                                                                        ui.add(
-                                                                            egui::Label::new(
-                                                                                RichText::new(&b.onion)
-                                                                                    .size(10.5)
-                                                                                    .color(palette.text_secondary),
-                                                                            )
-                                                                            .truncate(),
-                                                                        );
+                                                                        address_label_sized(ui, palette, &b.onion, 10.5, palette.text_secondary);
                                                                     }
                                                                     if !b.note.is_empty() {
                                                                         ui.add(
@@ -817,7 +814,7 @@ pub fn render(ui: &mut Ui, palette: &FluentPalette, p: BookmarksViewParams<'_>) 
                                                 |ui| {
                                                     ui.set_max_width(ui.available_width());
                                                     // 1. Title & status row (non-clickable)
-                                                    ui.horizontal_wrapped(|ui| {
+                                                    crate::reflow::wrapped(ui, |ui| {
                                                         let title = if b.name.is_empty() {
                                                             b.primary().to_string()
                                                         } else {
@@ -850,17 +847,19 @@ pub fn render(ui: &mut Ui, palette: &FluentPalette, p: BookmarksViewParams<'_>) 
                                                             ));
                                                         }
                                                         if !b.exit_country.is_empty() {
-                                                            crate::views::icons::draw_country_flag(
-                                                                ui,
-                                                                &b.exit_country,
-                                                            );
-                                                            ui.label(
-                                                                RichText::new(crate::i18n::tr(
-                                                                    "bookmarks.badge_exit",
-                                                                ))
-                                                                .size(11.0)
-                                                                .color(palette.text_secondary),
-                                                            );
+                                                            crate::widgets::row_group(ui, Id::new(("bm_exit_badge", idx)), |ui| {
+                                                                crate::views::icons::draw_country_flag(
+                                                                    ui,
+                                                                    &b.exit_country,
+                                                                );
+                                                                ui.label(
+                                                                    RichText::new(crate::i18n::tr(
+                                                                        "bookmarks.badge_exit",
+                                                                    ))
+                                                                    .size(11.0)
+                                                                    .color(palette.text_secondary),
+                                                                );
+                                                            });
                                                         }
                                                         if let Some(st) = status
                                                             .get(&host)
@@ -968,7 +967,7 @@ pub fn render(ui: &mut Ui, palette: &FluentPalette, p: BookmarksViewParams<'_>) 
                                 // Onion-Location: the site announced a .onion address.
                                 if b.onion.is_empty() {
                                     if let Some(hint) = onion_hints.get(&host) {
-                                        ui.horizontal_wrapped(|ui| {
+                                        crate::reflow::wrapped_controls(ui, |ui| {
                                             ui.add_space(34.0);
                                             ui.label(
                                                 RichText::new(crate::i18n::tr(
@@ -1189,7 +1188,7 @@ pub fn render(ui: &mut Ui, palette: &FluentPalette, p: BookmarksViewParams<'_>) 
                 ui.add_space(6.0);
                 ui.label(RichText::new(crate::i18n::tr("bookmarks.address")).size(13.0));
                 fluent_text_edit(ui, palette, &mut draft.b.address, "example.org", false, w);
-                ui.horizontal_wrapped(|ui| {
+                crate::reflow::wrapped(ui, |ui| {
                     let web = host.as_deref().is_some_and(|h| !is_onion(h));
                     ui.add_enabled_ui(web && tcp_core::favicon::open_url(&draft.b.address).is_some(), |ui| {
                         if fluent_flat_text_button(ui, palette, Id::new("bm_detect_onion"), Some("🧅"), crate::i18n::tr("bookmarks.detect_onion"))
@@ -1208,7 +1207,7 @@ pub fn render(ui: &mut Ui, palette: &FluentPalette, p: BookmarksViewParams<'_>) 
                 fluent_text_edit(ui, palette, &mut draft.b.group, crate::i18n::tr("bookmarks.group_hint"), false, w);
                 if !existing_groups.is_empty() {
                     ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
+                    crate::reflow::wrapped(ui, |ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                         for g in &existing_groups {
                             if fluent_flat_text_button(ui, palette, Id::new(("bm_group_chip", g.as_str())), None, g).clicked() {
@@ -1359,16 +1358,18 @@ pub fn render_settings_card(ui: &mut Ui, palette: &FluentPalette, cfg: &mut AppC
         {
         {
             {
-                ui.horizontal_wrapped(|ui| {
-                    crate::widgets::row_label_hint(ui, palette, crate::i18n::tr("bookmarks.open_with"), crate::i18n::tr("bookmarks.open_with_hint"));
-                    let opts = [
-                        (BookmarkOpen::TorBrowser, crate::i18n::tr("bookmarks.open_tor_browser")),
-                        (BookmarkOpen::DefaultBrowser, crate::i18n::tr("bookmarks.open_default")),
-                        (BookmarkOpen::CopyOnly, crate::i18n::tr("bookmarks.open_copy")),
-                    ];
-                    if crate::widgets::fluent_dropdown(ui, palette, Id::new("bm_open_mode"), &mut cfg.bookmark_open, &opts, 240.0) {
-                        settings_changed = true;
-                    }
+                crate::reflow::wrapped(ui, |ui| {
+                    crate::widgets::row_group(ui, Id::new("bm_open_grp"), |ui| {
+                        crate::widgets::row_label_hint(ui, palette, crate::i18n::tr("bookmarks.open_with"), crate::i18n::tr("bookmarks.open_with_hint"));
+                        let opts = [
+                            (BookmarkOpen::TorBrowser, crate::i18n::tr("bookmarks.open_tor_browser")),
+                            (BookmarkOpen::DefaultBrowser, crate::i18n::tr("bookmarks.open_default")),
+                            (BookmarkOpen::CopyOnly, crate::i18n::tr("bookmarks.open_copy")),
+                        ];
+                        if crate::widgets::fluent_dropdown(ui, palette, Id::new("bm_open_mode"), &mut cfg.bookmark_open, &opts, 240.0) {
+                            settings_changed = true;
+                        }
+                    });
                 });
                 match cfg.bookmark_open {
                     BookmarkOpen::TorBrowser => {
@@ -1432,15 +1433,17 @@ fn setting_row(ui: &mut Ui, palette: &FluentPalette, title: &str, summary: &str,
     egui::Frame::NONE
         .inner_margin(egui::Margin { left: crate::widgets::ROW_TEXT_INSET as i8, right: 0, top: 6, bottom: 6 })
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
+            crate::widgets::text_and_controls(
+                ui,
+                Id::new(("bm_setting_row", title)),
+                |ui| {
                     ui.label(RichText::new(title).size(13.5).color(palette.text_primary));
                     if !summary.is_empty() {
                         ui.label(RichText::new(summary).size(12.0).color(palette.text_secondary));
                     }
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), controls);
-            });
+                },
+                controls,
+            );
         });
 }
 
@@ -1581,7 +1584,7 @@ fn enable_dialog(ui: &mut Ui, palette: &FluentPalette, id: Id, pw_dlg_id: Id, st
             ui.add_space(8.0);
             fluent_card_divider(ui, palette);
             ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
+            crate::reflow::wrapped(ui, |ui| {
                 crate::widgets::title_hint(ui, palette, crate::i18n::tr("lock.keys_title"), 14.0, true, crate::i18n::tr("lock.add_key_hint"));
             });
             if st.keys_supported {
@@ -1751,7 +1754,7 @@ fn keys_dialog(ui: &mut Ui, palette: &FluentPalette, dlg_id: Id, st: &crate::app
                 ui.add_space(8.0);
                 fluent_card_divider(ui, palette);
                 ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
+                crate::reflow::wrapped(ui, |ui| {
                     crate::widgets::row_label_hint(ui, palette, crate::i18n::tr("lock.add_key"), crate::i18n::tr("lock.add_key_hint"));
                 });
                 ui.horizontal(|ui| {
@@ -1880,7 +1883,7 @@ pub fn render_tor_browser_settings(ui: &mut Ui, palette: &FluentPalette, cfg: &m
         Some(path) => (crate::trf!("bookmarks.tor_browser_found", path = path), palette.status_ok),
         None => (crate::i18n::tr("bookmarks.tor_browser_missing").to_string(), palette.status_warn),
     };
-    ui.horizontal_wrapped(|ui| {
+    crate::reflow::wrapped(ui, |ui| {
         ui.add_space(inset);
         ui.add(egui::Label::new(RichText::new(txt).size(12.0).color(col)).wrap());
     });

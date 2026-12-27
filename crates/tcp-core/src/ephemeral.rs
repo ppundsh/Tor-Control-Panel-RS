@@ -166,7 +166,7 @@ mod tests {
         s.max_streams = 10;
         assert_eq!(
             add_onion_command(&s).unwrap().as_str(),
-            "ADD_ONION NEW:ED25519-V3 Flags=V3Auth MaxStreams=10 Port=80,127.0.0.1:8080 ClientAuthV3=N2NU7BSRL6YODZCYPN4CREB54TYLKGIE2KYOQWLFYC23ZJVCE5DQ\r\n"
+            "ADD_ONION NEW:ED25519-V3 Flags=V3Auth MaxStreams=10 Port=80,127.0.0.1:8080 ClientAuthV3=N2NU7BSRL6YODZCYPN4CREB54TYLKGIE2KYOQWLFYC23ZJVCE5DQ\r\n" // gitleaks:allow (a public key, for this test)
         );
     }
 

@@ -353,6 +353,7 @@ fn blend_color(a: Color32, b: Color32, t: f32) -> Color32 {
 
 /// Draws a flat Win11 anti-aliased three-dot (`•••`) icon button with shared hover highlight.
 pub fn draw_ellipsis_button(ui: &mut Ui, palette: &FluentPalette, id: egui::Id) -> egui::Response {
+    let start = crate::reflow::begin(ui);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 26.0), egui::Sense::click());
     let hover_t = crate::motion::animate_bool_ease_in_out(ui.ctx(), id.with("hover"), resp.hovered());
     if ui.is_rect_visible(rect) {
@@ -374,6 +375,7 @@ pub fn draw_ellipsis_button(ui: &mut Ui, palette: &FluentPalette, id: egui::Id) 
             p.circle_filled(Pos2::new(c.x + dx, c.y), 1.45, dot_col);
         }
     }
+    crate::reflow::end(ui, id, start, rect);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -905,6 +907,9 @@ pub enum ToolIcon {
     Scan,
     Shield,
     Clear,
+    Check,
+    Pause,
+    Calendar,
 }
 
 /// Win11 Task Manager style borderless flat toolbar button with painted vector icon.
@@ -941,6 +946,7 @@ pub fn draw_flat_tool_button(
     } else {
         egui::Sense::hover()
     };
+    let start = crate::reflow::begin(ui);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), sense);
     let hover_t = if enabled {
         crate::motion::animate_bool_ease_in_out(ui.ctx(), id.with("hover"), resp.hovered())
@@ -974,75 +980,7 @@ pub fn draw_flat_tool_button(
                 _ => blend_color(palette.text_secondary, palette.text_primary, hover_t),
             }
         };
-        let st = Stroke::new(1.5_f32, icon_col);
-        match icon {
-            ToolIcon::Copy => {
-                p.rect_stroke(
-                    egui::Rect::from_min_size(Pos2::new(ic.x - 5.0, ic.y - 5.0), Vec2::new(7.5, 9.0)),
-                    1.5,
-                    st,
-                    StrokeKind::Inside,
-                );
-                p.rect_stroke(
-                    egui::Rect::from_min_size(Pos2::new(ic.x - 1.5, ic.y - 2.5), Vec2::new(7.5, 9.0)),
-                    1.5,
-                    st,
-                    StrokeKind::Inside,
-                );
-            }
-            ToolIcon::Trash => {
-                p.line_segment([Pos2::new(ic.x - 5.5, ic.y - 4.0), Pos2::new(ic.x + 5.5, ic.y - 4.0)], st);
-                p.line_segment([Pos2::new(ic.x - 2.0, ic.y - 6.0), Pos2::new(ic.x + 2.0, ic.y - 6.0)], st);
-                p.rect_stroke(
-                    egui::Rect::from_min_size(Pos2::new(ic.x - 4.0, ic.y - 4.0), Vec2::new(8.0, 9.5)),
-                    1.5,
-                    st,
-                    StrokeKind::Inside,
-                );
-                p.line_segment([Pos2::new(ic.x - 1.5, ic.y - 1.5), Pos2::new(ic.x - 1.5, ic.y + 3.0)], st);
-                p.line_segment([Pos2::new(ic.x + 1.5, ic.y - 1.5), Pos2::new(ic.x + 1.5, ic.y + 3.0)], st);
-            }
-            ToolIcon::Clear => {
-                p.line_segment([Pos2::new(ic.x - 5.0, ic.y + 4.5), Pos2::new(ic.x + 5.0, ic.y + 4.5)], st);
-                p.line_segment([Pos2::new(ic.x - 3.5, ic.y + 2.0), Pos2::new(ic.x + 3.5, ic.y - 5.0)], st);
-                p.line_segment([Pos2::new(ic.x - 1.0, ic.y + 4.0), Pos2::new(ic.x + 5.0, ic.y - 2.0)], st);
-            }
-            ToolIcon::RedX => {
-                let xs = Stroke::new(1.8_f32, icon_col);
-                p.line_segment([Pos2::new(ic.x - 4.2, ic.y - 4.2), Pos2::new(ic.x + 4.2, ic.y + 4.2)], xs);
-                p.line_segment([Pos2::new(ic.x - 4.2, ic.y + 4.2), Pos2::new(ic.x + 4.2, ic.y - 4.2)], xs);
-            }
-            ToolIcon::Refresh => {
-                let r = 5.5_f32;
-                let mut pts = Vec::with_capacity(18);
-                let start = -0.35_f32;
-                let end = 4.35_f32;
-                for i in 0..=16 {
-                    let a = start + (end - start) * (i as f32 / 16.0);
-                    pts.push(Pos2::new(ic.x + r * a.cos(), ic.y + r * a.sin()));
-                }
-                p.add(egui::Shape::line(pts, st));
-                let tip = Pos2::new(ic.x + r * start.cos(), ic.y + r * start.sin());
-                p.line_segment([tip, Pos2::new(tip.x - 3.0, tip.y - 1.0)], st);
-                p.line_segment([tip, Pos2::new(tip.x + 0.5, tip.y - 3.2)], st);
-            }
-            ToolIcon::Scan => {
-                p.circle_stroke(Pos2::new(ic.x - 1.5, ic.y - 1.5), 4.5, st);
-                p.line_segment([Pos2::new(ic.x + 1.8, ic.y + 1.8), Pos2::new(ic.x + 5.5, ic.y + 5.5)], st);
-            }
-            ToolIcon::Shield => {
-                let pts = vec![
-                    Pos2::new(ic.x, ic.y - 5.5),
-                    Pos2::new(ic.x + 5.0, ic.y - 3.5),
-                    Pos2::new(ic.x + 4.0, ic.y + 2.0),
-                    Pos2::new(ic.x, ic.y + 5.8),
-                    Pos2::new(ic.x - 4.0, ic.y + 2.0),
-                    Pos2::new(ic.x - 5.0, ic.y - 3.5),
-                    Pos2::new(ic.x, ic.y - 5.5),
-                ];
-                p.add(egui::Shape::line(pts, st));
-            }
-        }
+        paint_tool_icon(p, icon, ic, icon_col);
 
         if !label.is_empty() {
             p.galley(
@@ -1053,6 +991,7 @@ pub fn draw_flat_tool_button(
         }
     }
 
+    crate::reflow::end(ui, id, start, rect);
     if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
@@ -1109,7 +1048,7 @@ pub fn country_group_contains(group_id: &str, cc: &str) -> bool {
     }
 }
 
-fn paint_tool_icon(p: &egui::Painter, icon: ToolIcon, ic: Pos2, icon_col: Color32) {
+pub fn paint_tool_icon(p: &egui::Painter, icon: ToolIcon, ic: Pos2, icon_col: Color32) {
     let st = Stroke::new(1.5_f32, icon_col);
     match icon {
         ToolIcon::Copy => {
@@ -1147,6 +1086,23 @@ fn paint_tool_icon(p: &egui::Painter, icon: ToolIcon, ic: Pos2, icon_col: Color3
             let xs = Stroke::new(1.8_f32, icon_col);
             p.line_segment([Pos2::new(ic.x - 4.2, ic.y - 4.2), Pos2::new(ic.x + 4.2, ic.y + 4.2)], xs);
             p.line_segment([Pos2::new(ic.x - 4.2, ic.y + 4.2), Pos2::new(ic.x + 4.2, ic.y - 4.2)], xs);
+        }
+        ToolIcon::Check => {
+            let pts = vec![Pos2::new(ic.x - 5.0, ic.y + 0.2), Pos2::new(ic.x - 1.5, ic.y + 3.7), Pos2::new(ic.x + 5.2, ic.y - 3.8)];
+            p.add(egui::Shape::line(pts, Stroke::new(1.8_f32, icon_col)));
+        }
+        ToolIcon::Pause => {
+            for x in [-2.3_f32, 2.3] {
+                p.line_segment([Pos2::new(ic.x + x, ic.y - 4.2), Pos2::new(ic.x + x, ic.y + 4.2)], Stroke::new(2.0_f32, icon_col));
+            }
+        }
+        ToolIcon::Calendar => {
+            let r = Rect::from_center_size(Pos2::new(ic.x, ic.y + 0.7), Vec2::new(11.0, 9.6));
+            p.rect_stroke(r, 1.5, Stroke::new(1.2_f32, icon_col), StrokeKind::Inside);
+            p.line_segment([Pos2::new(r.left(), r.top() + 3.2), Pos2::new(r.right(), r.top() + 3.2)], Stroke::new(1.2_f32, icon_col));
+            for x in [-2.6_f32, 2.6] {
+                p.line_segment([Pos2::new(ic.x + x, r.top() - 1.8), Pos2::new(ic.x + x, r.top() + 1.0)], Stroke::new(1.2_f32, icon_col));
+            }
         }
         ToolIcon::Refresh => {
             let r = 5.5_f32;

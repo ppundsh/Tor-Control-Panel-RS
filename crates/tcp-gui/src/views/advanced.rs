@@ -637,7 +637,7 @@ pub fn render_server_advanced(
                     &mut s.family_id,
                     "*",
                 );
-                ui.horizontal_wrapped(|ui| {
+                crate::reflow::wrapped(ui, |ui| {
                     ui.add_space(4.0);
                     if fluent_flat_text_button(
                         ui,
@@ -1199,21 +1199,14 @@ pub fn render_bridge_source_card(
         let n = &mut cfg.network;
         ui.horizontal(|ui| {
             row_label(ui, palette, t.x("adv.br.source"));
-            let src = [
-                (BridgeSource::Inline, t.x("adv.br.src_inline")),
-                (BridgeSource::File, t.x("adv.br.src_file")),
-            ];
-            if fluent_dropdown(
-                ui,
-                palette,
-                Id::new("adv_br_src"),
-                &mut n.bridges_source,
-                &src,
-                200.0,
-            ) {
+            let mut idx = usize::from(n.bridges_source == BridgeSource::File);
+            let labels = [t.x("adv.br.src_inline"), t.x("adv.br.src_file")];
+            if crate::widgets::fluent_segmented(ui, palette, Id::new("adv_br_src_seg"), &mut idx, &labels) {
+                n.bridges_source = if idx == 0 { BridgeSource::Inline } else { BridgeSource::File };
                 action = Some(SettingsAction::SaveConfig);
             }
         });
+        let slide = crate::list_anim::SwitchSlide::begin(ui, Id::new("adv_br_src_slide"), i32::from(n.bridges_source == BridgeSource::File));
         if n.bridges_source == BridgeSource::File {
             ui.horizontal(|ui| {
                 let mut path = n.bridges_file_path.clone();
@@ -1309,6 +1302,7 @@ pub fn render_bridge_source_card(
                 });
             });
         }
+        slide.end(ui);
 
         section(ui, palette, t.x("adv.br.cache"));
         ui.label(

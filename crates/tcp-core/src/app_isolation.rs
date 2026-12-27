@@ -4,6 +4,11 @@
 //! streams with credentials (Tor Browser isolates per site that way), `.onion` and
 //! Tor's own streams are handed back to Tor (`ATTACHSTREAM <id> 0`).
 //!
+//! The same option names the program behind a refused connection: Tor refuses Tor
+//! traffic right after it reports the stream, and the connection is gone before its
+//! program can be looked up. After such a refusal new streams wait for a while, only
+//! until the lookup is done ([`AppIsolation::on_refused`]).
+//!
 //! This is a state machine without I/O: the control connection feeds it Tor's events
 //! and replies, and sends the [`IsoAction`]s it returns.
 use crate::models::{CircuitStatus, StreamInfo};
@@ -20,6 +25,10 @@ pub const MAX_STREAMS: usize = 4096;
 pub const MAX_ATTEMPTS: u8 = 3;
 /// Failed builds in a row before a program's waiting streams are closed.
 pub const MAX_BUILD_FAILURES: u8 = 3;
+/// How long new streams wait for the lookup after the last refused one.
+pub const HOLD_AFTER_REFUSAL: Duration = Duration::from_secs(600);
+/// Streams set aside before Tor read the command that ends the hold are handed back.
+const HOLD_GRACE: Duration = Duration::from_secs(5);
 const MAX_RETIRED: usize = 512;
 const MAX_HANDED_BACK: usize = 4096;
 
@@ -89,6 +98,11 @@ pub struct AppIsolation {
     circ_owner: HashMap<String, String>,
     retired: HashSet<String>,
     handed_back: HashSet<String>,
+    /// Without isolation, streams wait for the lookup until then.
+    hold_until: Option<Instant>,
+    grace_until: Option<Instant>,
+    /// New streams seen before the first [`AppIsolation::set_enabled`].
+    early: Vec<StreamInfo>,
 }
 
 fn is_id(s: &str) -> bool {
@@ -108,6 +122,7 @@ impl AppIsolation {
     pub fn set_enabled(&mut self, on: bool, opts: IsoOptions) -> Vec<IsoAction> {
         let changed = on != self.enabled || !self.synced;
         self.synced = true;
+        let early = std::mem::take(&mut self.early);
         self.opts = opts;
         if !changed {
             return Vec::new();
@@ -130,8 +145,39 @@ impl AppIsolation {
             self.retired.clear();
             self.handed_back.clear();
         }
-        out.push(IsoAction::LeaveUnattached(on));
+        if self.hold_until.is_none() {
+            out.push(IsoAction::LeaveUnattached(on));
+        }
+        // Tor may still set streams aside until it reads the command, also when the
+        // option was left on by an earlier control connection.
+        let now = Instant::now();
+        self.grace_until = (!on).then_some(now + HOLD_GRACE);
+        for st in early {
+            out.extend(self.on_stream(&st, Some(st.source_app.as_str()), now));
+        }
         out
+    }
+
+    /// Tor refused a stream as Tor traffic sent through Tor.
+    pub fn on_refused(&mut self, now: Instant) -> Vec<IsoAction> {
+        let holding = self.hold_until.replace(now + HOLD_AFTER_REFUSAL).is_some();
+        if holding || self.enabled {
+            return Vec::new();
+        }
+        vec![IsoAction::LeaveUnattached(true)]
+    }
+
+    /// Ends the hold when its time is over.
+    pub fn tick(&mut self, now: Instant) -> Vec<IsoAction> {
+        if self.hold_until.is_none_or(|t| now < t) {
+            return Vec::new();
+        }
+        self.hold_until = None;
+        if self.enabled {
+            return Vec::new();
+        }
+        self.grace_until = Some(now + HOLD_GRACE);
+        vec![IsoAction::LeaveUnattached(false)]
     }
 
     /// New identity: circuits in use take no new streams.
@@ -157,7 +203,23 @@ impl AppIsolation {
     /// A STREAM event; `source` is the program at the application end (new streams).
     pub fn on_stream(&mut self, st: &StreamInfo, source: Option<&str>, now: Instant) -> Vec<IsoAction> {
         let mut out = Vec::new();
-        if !self.enabled || !is_id(&st.id) {
+        if !is_id(&st.id) {
+            return out;
+        }
+        if !self.synced {
+            let new = matches!(st.status.as_str(), "NEW" | "NEWRESOLVE");
+            if new && self.early.len() < MAX_STREAMS && self.early.iter().all(|e| e.id != st.id) {
+                self.early.push(st.clone());
+            } else if matches!(st.status.as_str(), "CLOSED" | "FAILED") {
+                self.early.retain(|e| e.id != st.id);
+            }
+            return out;
+        }
+        if !self.enabled {
+            let held = self.hold_until.is_some() || self.grace_until.is_some_and(|t| now < t);
+            if held && matches!(st.status.as_str(), "NEW" | "NEWRESOLVE" | "DETACHED") {
+                out.push(IsoAction::Attach { stream: st.id.clone(), circuit: "0".into() });
+            }
             return out;
         }
         match st.status.as_str() {
@@ -615,6 +677,57 @@ mod tests {
     }
 
     #[test]
+    fn after_a_refusal_new_streams_wait_only_for_their_source() {
+        let t0 = Instant::now();
+        let mut iso = AppIsolation::default();
+        iso.set_enabled(false, opts());
+        assert_eq!(iso.on_refused(t0), vec![IsoAction::LeaveUnattached(true)]);
+        // Every kind of stream goes straight back to Tor, also after Tor detached it.
+        for (id, status, target, user) in
+            [("1", "NEW", "a.com:443", ""), ("2", "NEW", "b.com:443", "u"), ("3", "NEWRESOLVE", "c.com:0", ""), ("1", "DETACHED", "a.com:443", "")]
+        {
+            assert_eq!(iso.on_stream(&st(id, status, "0", target, user), Some("C:\\A.exe"), t0), vec![attach(id, "0")]);
+        }
+        assert_eq!(iso.on_stream(&st("1", "SUCCEEDED", "4", "a.com:443", ""), None, t0), vec![]);
+        // Another refusal extends the time without a second command.
+        let t1 = t0 + HOLD_AFTER_REFUSAL - Duration::from_secs(1);
+        assert_eq!(iso.on_refused(t1), vec![]);
+        assert_eq!(iso.tick(t0 + HOLD_AFTER_REFUSAL), vec![]);
+        let end = t1 + HOLD_AFTER_REFUSAL;
+        assert_eq!(iso.tick(end), vec![IsoAction::LeaveUnattached(false)]);
+        assert_eq!(iso.tick(end), vec![]);
+        // A stream Tor set aside before it read the command is still handed back.
+        assert_eq!(iso.on_stream(&st("8", "NEW", "0", "a.com:443", ""), None, end), vec![attach("8", "0")]);
+        assert_eq!(iso.on_stream(&st("9", "NEW", "0", "a.com:443", ""), None, end + Duration::from_secs(60)), vec![]);
+    }
+
+    #[test]
+    fn a_stream_set_aside_while_isolation_is_turned_off_goes_back_to_tor() {
+        let now = Instant::now();
+        let mut iso = ready(now);
+        iso.set_enabled(false, opts());
+        // Tor reported it before it read the command.
+        assert_eq!(iso.on_stream(&st("7", "NEW", "0", "a.com:443", ""), None, now), vec![attach("7", "0")]);
+    }
+
+    #[test]
+    fn holding_after_a_refusal_and_isolation_share_the_option() {
+        let t0 = Instant::now();
+        // With isolation on, streams wait anyway and keep going to their program's circuit.
+        let mut iso = ready(t0);
+        assert_eq!(iso.on_refused(t0), vec![]);
+        assert_eq!(iso.on_stream(&st("2", "NEW", "0", "b.com:443", ""), Some("C:\\A.exe"), t0), vec![attach("2", "10")]);
+        // Turned off during the hold: the option stays until the hold ends.
+        assert!(!iso.set_enabled(false, opts()).contains(&IsoAction::LeaveUnattached(false)));
+        assert_eq!(iso.on_stream(&st("3", "NEW", "0", "b.com:443", ""), None, t0), vec![attach("3", "0")]);
+        assert_eq!(iso.tick(t0 + HOLD_AFTER_REFUSAL), vec![IsoAction::LeaveUnattached(false)]);
+        // The end of a hold leaves the option to isolation.
+        let mut iso = ready(t0);
+        iso.on_refused(t0);
+        assert_eq!(iso.tick(t0 + HOLD_AFTER_REFUSAL), vec![]);
+    }
+
+    #[test]
     fn turning_off_hands_every_waiting_stream_back_to_tor() {
         let now = Instant::now();
         let mut iso = ready(now);
@@ -623,7 +736,8 @@ mod tests {
             iso.set_enabled(false, opts()),
             vec![attach("2", "0"), IsoAction::CloseCircuitIfUnused("10".into()), IsoAction::LeaveUnattached(false)]
         );
-        assert!(iso.on_stream(&st("3", "NEW", "0", "b.com:80", ""), Some("b"), now).is_empty());
+        let later = Instant::now() + HOLD_GRACE;
+        assert!(iso.on_stream(&st("3", "NEW", "0", "b.com:80", ""), Some("b"), later).is_empty());
         // Unchanged state: nothing to send.
         assert!(iso.set_enabled(false, opts()).is_empty());
     }

@@ -30,7 +30,6 @@ pub const TOR_LOG_ZH: &[(&str, &str)] = &[
     ("Starting with guard context \"{ctx}\"", "以入口守衛情境「{ctx}」啟動"),
     ("We now have enough directory information to build circuits.", "已取得足夠的目錄資訊，可以建立迴路。"),
     ("Tor has successfully opened a circuit. Looks like client functionality is working.", "Tor 已成功建立迴路，用戶端功能運作正常。"),
-    ("Circuit build expiry summary: {detail}", "迴路建立逾時統計：{detail}"),
     ("Delaying directory fetches: {reason}", "延後目錄下載：{reason}"),
     ("Ignoring directory request, since no bridge nodes are available yet.", "目前還沒有可用的網橋，忽略目錄請求。"),
     ("new bridge descriptor '{nick}' (fresh): {rest}", "取得新的網橋描述「{nick}」（最新）：{rest}"),
@@ -44,8 +43,13 @@ pub const TOR_LOG_ZH: &[(&str, &str)] = &[
     ("Tor now sees network activity. Restoring circuit build timeout recording. Network was down for {n} seconds during {m} circuit attempts.", "Tor 重新偵測到網路活動，恢復記錄迴路建立逾時。網路中斷了 {n} 秒，期間嘗試了 {m} 次迴路。"),
     ("Your network connection speed appears to have changed. Resetting timeout to {n}ms after {m} timeouts and {k} buildtimes.", "網路速度似乎改變了：在 {m} 次逾時、{k} 筆建立時間後，將逾時重設為 {n} 毫秒。"),
     ("Tor has been idle for {n} seconds; going dormant.", "Tor 已閒置 {n} 秒，進入休眠。"),
-    ("Heartbeat: Tor's uptime is {up}, with {c} circuits open. I've sent {s} and received {r}.{rest}", "心跳：Tor 已執行 {up}，目前 {c} 條迴路；已傳送 {s}、接收 {r}。{rest}"),
+    // Every sentence is spelled out: the amounts contain "." themselves.
+    ("Heartbeat: Tor's uptime is {d} days {h}:{m} hours, with {c} circuits open. I've sent {s} and received {r}. I've received {i4} connections on IPv4 and {i6} on IPv6. I've made {o4} connections with IPv4 and {o6} with IPv6.{rest}", "心跳：Tor 已執行 {d} 天 {h} 小時 {m} 分，目前 {c} 條迴路；已傳送 {s}、接收 {r}。收到的連線：IPv4 {i4} 條、IPv6 {i6} 條；建立的連線：IPv4 {o4} 條、IPv6 {o6} 條。{rest}"),
+    ("Heartbeat: Tor's uptime is {d} day {h}:{m} hours, with {c} circuits open. I've sent {s} and received {r}. I've received {i4} connections on IPv4 and {i6} on IPv6. I've made {o4} connections with IPv4 and {o6} with IPv6.{rest}", "心跳：Tor 已執行 {d} 天 {h} 小時 {m} 分，目前 {c} 條迴路；已傳送 {s}、接收 {r}。收到的連線：IPv4 {i4} 條、IPv6 {i6} 條；建立的連線：IPv4 {o4} 條、IPv6 {o6} 條。{rest}"),
+    ("Heartbeat: Tor's uptime is {h}:{m} hours, with {c} circuits open. I've sent {s} and received {r}. I've received {i4} connections on IPv4 and {i6} on IPv6. I've made {o4} connections with IPv4 and {o6} with IPv6.{rest}", "心跳：Tor 已執行 {h} 小時 {m} 分，目前 {c} 條迴路；已傳送 {s}、接收 {r}。收到的連線：IPv4 {i4} 條、IPv6 {i6} 條；建立的連線：IPv4 {o4} 條、IPv6 {o6} 條。{rest}"),
+    ("Average packaged cell fullness: {a}%. TLS write overhead: {b}%", "資料單元平均填充率：{a}%；TLS 傳送額外負擔：{b}%"),
     ("Have tried resolving or connecting to address '{addr}' at {n} different places. Giving up.", "已在 {n} 個不同位置嘗試解析或連線到「{addr}」，放棄。"),
+    ("Not attempting connection to {addr} because the network would reject it. Are you trying to send Tor traffic over Tor? This traffic can be harmful to the Tor network. If you really need it, try using a bridge as a workaround.", "未嘗試連線到 {addr}，因為 Tor 網路會拒絕此連線。是否有程式正透過 Tor 傳送 Tor 流量？此類流量可能對 Tor 網路造成危害；如確有需要，可嘗試改用網橋。"),
     ("Tried for {n} seconds to get a connection to {target}. Giving up.{rest}", "嘗試了 {n} 秒仍無法連到 {target}，放棄。{rest}"),
     ("We'd like to launch a circuit to handle a connection, but we already have {n} general-purpose client circuits pending. Waiting until some finish.{rest}", "需要新迴路處理連線，但已有 {n} 條一般用途迴路在建立中，等待其中一些完成。{rest}"),
     ("Application request to port {port}: this port is commonly used for unencrypted protocols. Please make sure you don't send anything you would mind the rest of the Internet reading!{rest}", "應用程式要求連到連接埠 {port}：此連接埠常用於未加密的協定，請勿傳送不宜被網路上他人看見的內容。{rest}"),
@@ -63,7 +67,6 @@ pub const TOR_LOG_ZH: &[(&str, &str)] = &[
     ("You are running a new relay. Thanks for helping the Tor network! If you wish to know what will happen in the upcoming weeks regarding its usage, have a look at {url}", "您正在執行新的中繼節點，感謝您協助 Tor 網路。如需了解接下來幾週的使用量變化，請參考 {url}"),
     ("It looks like I need to generate and sign a new medium-term signing key, because I don't have one. To do that, I need to load (or create) the permanent master identity key. If the master identity key was not moved or encrypted with a passphrase, this will be done automatically and no further action is required. Otherwise, provide the necessary data using 'tor --keygen' to do it manually.", "需要產生並簽署新的中期簽章金鑰，因此要載入（或建立）永久主身分金鑰；若主金鑰未被移走或加密，會自動完成，不需要其他動作。"),
     ("Your Tor server's identity key fingerprint is '{fp}'", "您的 Tor 伺服器身分金鑰指紋：{fp}"),
-    ("Configured hibernation. This interval began at {start}; the scheduled wake-up time was {wake}; we expect to exhaust our quota for this interval around {end}; the next interval begins at {next} (all times local)", "已設定流量配額休眠：本期始於 {start}，預定喚醒 {wake}，預計在 {end} 左右用完本期配額，下一期始於 {next}（皆為本地時間）"),
     ("Bandwidth soft limit reached; commencing hibernation. No new connections will be accepted", "已達流量軟性上限，開始休眠，不再接受新連線"),
     ("Hibernation period ended. Resuming normal activity.", "休眠期結束，恢復正常運作。"),
     ("Guessed our IP address as {ip} (source: {src}).", "推測本機 IP 為 {ip}（來源：{src}）。"),
@@ -83,6 +86,16 @@ pub const TOR_LOG_ZH: &[(&str, &str)] = &[
 /// Fixed Tor phrases (bootstrap summaries etc.), also used to translate the values
 /// captured by other patterns.
 pub const TOR_PHRASES_ZH: &[(&str, &str)] = &[
+    ("We are currently hibernating.", "目前因流量上限而休止。"),
+    // What was downloaded, in the summary of the heartbeat.
+    ("server descriptor fetch", "節點描述"),
+    ("extra-info fetch", "節點額外資訊"),
+    ("consensus network-status fetch", "網路共識"),
+    ("authority cert fetch", "目錄權威憑證"),
+    ("status vote fetch", "共識投票"),
+    ("consensus signature fetch", "共識簽章"),
+    ("hidden-service descriptor fetch", "洋蔥服務描述"),
+    ("microdescriptor fetch", "微描述"),
     ("Starting", "開始"),
     ("Done", "完成"),
     ("Connecting to pluggable transport", "正在連線到傳輸外掛"),
@@ -136,6 +149,8 @@ pub fn builtin_zh_patterns() -> &'static [(&'static str, &'static str)] {
     static ALL: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
     ALL.get_or_init(|| {
         let mut v: Vec<(&'static str, &'static str)> = TOR_LOG_ZH.to_vec();
+        v.extend_from_slice(crate::log_tor_zh::TOR_NOTICES_ZH);
+        v.extend_from_slice(crate::log_tor_zh::TOR_WARNINGS_ZH);
         v.extend_from_slice(TOR_PHRASES_ZH);
         for (a, az) in HS_DESC_ACTIONS_ZH {
             for (u, uz) in HS_DESC_AUTH_ZH {
@@ -251,6 +266,14 @@ fn strip_tag(s: &str) -> &str {
     t
 }
 
+/// Splits off the count Tor adds to a message whose repeats it held back:
+/// `… [3 similar message(s) suppressed in last 300 seconds]`.
+fn split_repeats(msg: &str) -> Option<(&str, &str)> {
+    let at = msg.rfind(" [")?;
+    let tail = &msg[at + 1..];
+    (tail.contains(" similar message(s) suppressed in last ") && tail.ends_with(" seconds]")).then(|| (&msg[..at], tail))
+}
+
 fn has_cjk(s: &str) -> bool {
     s.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c) || ('\u{3000}'..='\u{303f}').contains(&c) || ('\u{ff00}'..='\u{ffef}').contains(&c))
 }
@@ -308,9 +331,32 @@ fn build(table: &'static crate::i18n::AdvTable) -> Translator {
 }
 
 impl Translator {
+    /// A list of amounts, `51488 (microdescriptor fetch); 7000 (…)`, with the names that
+    /// are known translated. `None` when `v` is not such a list or no name is known.
+    fn amounts(&self, v: &str) -> Option<String> {
+        let mut known = false;
+        let mut items = Vec::new();
+        for item in v.split("; ") {
+            let (n, name) = item.strip_suffix(')')?.split_once(" (")?;
+            if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let shown = self.phrases.get(name);
+            known |= shown.is_some();
+            items.push(format!("{n}（{}）", shown.map_or(name, String::as_str)));
+        }
+        known.then(|| items.join("；"))
+    }
+
     fn translate(&mut self, msg: &str) -> String {
         if let Some(hit) = self.cache.get(msg) {
             return hit.clone();
+        }
+        if let Some((text, count)) = split_repeats(msg) {
+            let (text, count) = (self.translate(text), self.translate(count));
+            // A Chinese count has its own brackets and needs no space before it.
+            let space = if count.starts_with('〔') { "" } else { " " };
+            return format!("{text}{space}{count}");
         }
         let mut out: Option<String> = None;
         for p in &self.tor {
@@ -323,7 +369,7 @@ impl Translator {
                         let t = v.trim();
                         match self.phrases.get(t) {
                             Some(tr) if !t.is_empty() => v.replacen(t, tr, 1),
-                            _ => (*v).to_string(),
+                            _ => self.amounts(v).unwrap_or_else(|| (*v).to_string()),
                         }
                     })
                     .collect();
@@ -405,6 +451,98 @@ mod tests {
         );
         assert_eq!(tr.translate("UPLOAD abc UNKNOWN ($AA~x)"), "上傳描述 abc 驗證未知 ($AA~x)");
         assert_eq!(tr.translate("REQUESTED abc NO_AUTH ($AA~x)"), "請求描述 abc 無驗證 ($AA~x)");
+    }
+
+    #[test]
+    fn the_tor_over_tor_warning_is_translated() {
+        let line = "Not attempting connection to [scrubbed]:443 because the network would reject it. Are you trying to send Tor traffic over Tor? This traffic can be harmful to the Tor network. If you really need it, try using a bridge as a workaround.";
+        let shown = builtin_zh_patterns().iter().find_map(|(s, t)| {
+            let p = Pattern::new(s, t);
+            p.captures(line).map(|c| p.render(&c))
+        });
+        assert!(shown.is_some_and(|t| t.contains("[scrubbed]:443") && t.contains("網橋")));
+    }
+
+    /// What the built-in patterns make of a Tor message.
+    fn shown(line: &str) -> Option<String> {
+        static ALL: std::sync::OnceLock<Vec<Pattern>> = std::sync::OnceLock::new();
+        ALL.get_or_init(|| builtin_zh_patterns().iter().map(|(s, t)| Pattern::new(s, t)).collect())
+            .iter()
+            .find_map(|p| p.captures(line).map(|c| p.render(&c)))
+    }
+
+    #[test]
+    fn the_circuit_expiry_summary_is_translated_in_full() {
+        let t = shown("Circuit build expiry summary: prefix_hops_0=0 prefix_hops_1=1 prefix_hops_2=0 post_prefix=0 open_channel=1 other_channel=0 late_firsthop=0 completed=18 abandoned=1 excluded=0 adaptive=1 connection_failed=0 channels_retired=0 firsthop_preserved=0 (build stages are at measurement or circuit expiry; recovery probes may finish later)").unwrap();
+        assert!(t.contains("完成 18 條") && !t.contains(|c: char| c.is_ascii_alphabetic()), "{t}");
+    }
+
+    #[test]
+    fn warnings_and_their_variants_are_translated() {
+        let mut t = build(crate::i18n::builtin_adv(false));
+        for (msg, zh) in [
+            ("Could not bind to 127.0.0.1:9050: Address already in use [WSAEADDRINUSE ]. Is Tor already running?",
+             "無法使用 127.0.0.1:9050：Address already in use [WSAEADDRINUSE ]。Tor 是否已在執行？"),
+            ("Rejecting SOCKS request for anonymous connection to private address 10.0.0.1.",
+             "拒絕 SOCKS 匿名連到私人位址 10.0.0.1。"),
+            ("Your log may contain sensitive information - you disabled SafeLogging. Don't log unless it serves an important reason. Overwrite the log afterwards.",
+             "日誌可能包含敏感資訊：已停用 SafeLogging。除非有必要，請勿記錄，並在使用後清除日誌內容。"),
+            ("Hidden service (C:/x) with no ports configured.", "洋蔥服務（C:/x）未設定連接埠。"),
+        ] {
+            assert_eq!(t.translate(msg), zh);
+        }
+    }
+
+    #[test]
+    fn the_heartbeat_messages_are_translated_in_full() {
+        let mut t = build(crate::i18n::builtin_adv(false));
+        let conns = "I've received 67 connections on IPv4 and 0 on IPv6. I've made 7 connections with IPv4 and 0 with IPv6.";
+        let conns_zh = "收到的連線：IPv4 67 條、IPv6 0 條；建立的連線：IPv4 7 條、IPv6 0 條。";
+        for (up, up_zh) in [("6:00 hours", "6 小時 00 分"), ("1 day 2:03 hours", "1 天 2 小時 03 分"), ("12 days 0:59 hours", "12 天 0 小時 59 分")] {
+            for (end, end_zh) in [("", ""), (" We are currently hibernating.", " 目前因流量上限而休止。")] {
+                assert_eq!(
+                    t.translate(&format!("Heartbeat: Tor's uptime is {up}, with 0 circuits open. I've sent 2.31 MB and received 18.93 MB. {conns}{end}")),
+                    format!("心跳：Tor 已執行 {up_zh}，目前 0 條迴路；已傳送 2.31 MB、接收 18.93 MB。{conns_zh}{end_zh}")
+                );
+            }
+        }
+        for (msg, zh) in [
+            ("While not bootstrapping, fetched this many bytes: 51488 (consensus network-status fetch); 7000 (microdescriptor fetch)",
+             "非啟動期間下載的資料量（位元組）：51488（網路共識）；7000（微描述）"),
+            ("While bootstrapping, fetched this many bytes: 9 (authority cert fetch)", "啟動期間下載的資料量（位元組）：9（目錄權威憑證）"),
+            // A name that is not known stays as it is.
+            ("While bootstrapping, fetched this many bytes: 9 (new thing); 8 (microdescriptor fetch)", "啟動期間下載的資料量（位元組）：9（new thing）；8（微描述）"),
+            ("While bootstrapping, fetched this many bytes: 9 (; x", "啟動期間下載的資料量（位元組）：9 (; x"),
+            ("Average packaged cell fullness: 70.938%. TLS write overhead: 4%", "資料單元平均填充率：70.938%；TLS 傳送額外負擔：4%"),
+        ] {
+            assert_eq!(t.translate(msg), zh);
+        }
+    }
+
+    /// Tor adds a count to a message it held back repeats of.
+    #[test]
+    fn a_count_of_held_back_repeats_does_not_stop_the_translation() {
+        let mut t = build(crate::i18n::builtin_adv(false));
+        assert_eq!(
+            t.translate("Rejecting SOCKS request for anonymous connection to private address 10.0.0.1. [3 similar message(s) suppressed in last 300 seconds]"),
+            "拒絕 SOCKS 匿名連到私人位址 10.0.0.1。〔300 秒內另有 3 則相同訊息〕"
+        );
+        // Not a count: left alone, whatever the text looks like.
+        for odd in [" [", " [ similar message(s) suppressed in last ", "x [y]", " [網 similar message(s) suppressed in last 網 seconds]"] {
+            let _ = t.translate(odd);
+        }
+        assert_eq!(t.translate("zzz [y]"), "zzz [y]");
+    }
+
+    #[test]
+    fn no_pattern_hides_a_later_one() {
+        for (src, dst) in crate::log_tor_zh::TOR_NOTICES_ZH.iter().chain(crate::log_tor_zh::TOR_WARNINGS_ZH) {
+            let p = Pattern::new(src, dst);
+            let values: Vec<String> = (1..=p.names.len()).map(|n| n.to_string()).collect();
+            let values: Vec<&str> = values.iter().map(String::as_str).collect();
+            let line = Pattern::new(src, src).render(&values);
+            assert_eq!(shown(&line).as_deref(), Some(p.render(&values).as_str()), "{src}");
+        }
     }
 
     #[test]

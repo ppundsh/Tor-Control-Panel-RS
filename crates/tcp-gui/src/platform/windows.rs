@@ -46,6 +46,14 @@ pub mod notify {
     pub use tcp_win32::notify::show_notification;
 }
 
+pub mod fonts {
+    pub use tcp_win32::fonts::map_file;
+}
+
+pub mod locale {
+    pub use tcp_win32::locale::display_language_is_chinese;
+}
+
 pub mod power {
     pub use tcp_win32::power::{set_efficiency_mode, trim_working_set, window_shown};
 }
@@ -67,7 +75,7 @@ pub mod theme {
         SystemTheme { dark_mode: t.dark_mode, accent_rgb: t.accent_rgb }
     }
 
-    pub use tcp_win32::theme::set_native_menu_theme;
+    pub use tcp_win32::theme::{popup_menu_open, set_native_menu_theme};
 }
 
 pub mod tor_binary {
@@ -81,6 +89,10 @@ pub mod window {
         find_window_by_title_in_current_process as find_window_by_title, hide_window_to_tray,
         restore_window_from_tray, wake_hidden_window,
     };
+
+    /// Icon sizes in pixels at the current scale (window: small and big), and the window's
+    /// icons from images of an `.ico` file.
+    pub use tcp_win32::icon::{set_window_icons, tray_icon_size, window_icon_sizes};
 
     /// Maximizing fills the monitor's work area, not the taskbar (the window has no caption).
     pub fn keep_maximized_in_work_area(hwnd: isize) {

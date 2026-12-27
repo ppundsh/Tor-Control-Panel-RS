@@ -17,7 +17,7 @@ mod imp;
 #[path = "fallback.rs"]
 mod imp;
 
-pub use imp::{autostart, clipboard, fs_security, identity, net, notify, power, process, profile, secrets, theme, tor_binary, window};
+pub use imp::{autostart, clipboard, fonts, fs_security, identity, locale, net, notify, power, process, profile, secrets, theme, tor_binary, window};
 
 /// Colours and mode of the system theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

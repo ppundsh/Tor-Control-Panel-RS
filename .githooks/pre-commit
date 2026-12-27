@@ -1,0 +1,17 @@
+#!/bin/sh
+# dev-standards-template: pre-commit v1
+# Secret scan of staged changes (dev-standards docs/security.md S1).
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-commit: gitleaks not installed; secret scan skipped (install: winget install gitleaks)" >&2
+  exit 0
+fi
+if gitleaks git --help >/dev/null 2>&1; then
+  set -- git --pre-commit --staged
+else
+  set -- protect --staged
+fi
+if ! gitleaks "$@" --redact --no-banner; then
+  echo "pre-commit: gitleaks found possible secrets in the staged changes. Remove them; do not bypass with --no-verify." >&2
+  exit 1
+fi
+exit 0

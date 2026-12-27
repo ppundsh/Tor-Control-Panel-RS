@@ -1,6 +1,7 @@
 //! A window without a caption (the panel draws its own title bar) is maximized by
 //! Windows over the whole monitor, taskbar included. Its `WM_GETMINMAXINFO` is answered
 //! here with the monitor's work area instead, the way a captioned window is maximized.
+//! The same handler stops the drawing while the computer goes to sleep (`sleep`).
 
 /// Rectangle as `(left, top, right, bottom)` in screen pixels.
 pub type Rect = (i32, i32, i32, i32);
@@ -25,8 +26,8 @@ pub fn keep_in_work_area(hwnd_raw: isize) {
     if hwnd_raw == 0 || INSTALLED.load(Ordering::Acquire) == hwnd_raw {
         return;
     }
-    // SAFETY: `hwnd_raw` is this process's main window; the handler keeps no data and
-    // passes every message on.
+    // SAFETY: `hwnd_raw` is this process's main window; the handler gets no pointer and
+    // passes every message on, except the drawing ones on the way to sleep.
     let ok = unsafe { SetWindowSubclass(HWND(hwnd_raw as *mut core::ffi::c_void), Some(handler), SUBCLASS_ID, 0) };
     if ok.as_bool() {
         INSTALLED.store(hwnd_raw, Ordering::Release);
@@ -61,8 +62,30 @@ unsafe extern "system" fn handler(
     _data: usize,
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use crate::sleep::{running_ms, Sleep, Step};
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
     use windows::Win32::UI::Shell::DefSubclassProc;
-    use windows::Win32::UI::WindowsAndMessaging::{MINMAXINFO, WM_GETMINMAXINFO};
+    use windows::Win32::UI::WindowsAndMessaging::{MINMAXINFO, WM_GETMINMAXINFO, WM_PAINT, WM_SIZE};
+    static SLEEP: std::sync::Mutex<Sleep> = std::sync::Mutex::new(Sleep::new());
+    // The lock is released before anything is handled: handling can send messages here.
+    let step = SLEEP.lock().unwrap_or_else(|e| e.into_inner()).step(msg, wparam.0, lparam.0, running_ms());
+    match step {
+        Step::Pass => {}
+        Step::Drop => {
+            if msg == WM_PAINT {
+                // Otherwise Windows sends it again at once.
+                let _ = ValidateRect(hwnd, None);
+            }
+            return LRESULT(0);
+        }
+        Step::Wake(size) => {
+            if let Some((w, l)) = size {
+                DefSubclassProc(hwnd, WM_SIZE, WPARAM(w), LPARAM(l));
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
     // The default handling first (it sets the minimum size), then the maximized bounds.
     let res = DefSubclassProc(hwnd, msg, wparam, lparam);
     if msg == WM_GETMINMAXINFO && lparam.0 != 0 {
@@ -95,6 +118,66 @@ mod tests {
         assert_eq!(maximized_bounds((-2560, 0, 0, 1440), (-2560, 0, 0, 1392)), ((0, 0), (2560, 1392)));
         // Taskbar at the top of a monitor below the first one.
         assert_eq!(maximized_bounds((0, 1080, 1920, 2160), (0, 1128, 1920, 2160)), ((0, 48), (1920, 1032)));
+    }
+
+    /// The graphics card goes away while the computer goes to sleep; drawing then fails
+    /// and ended the program.
+    #[test]
+    fn nothing_is_drawn_between_the_sleep_and_the_wake_message() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows::core::w;
+        use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SendMessageW, WINDOW_EX_STYLE, WM_PAINT,
+            WM_POWERBROADCAST, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        };
+        static PAINTS: AtomicUsize = AtomicUsize::new(0);
+        static SIZE: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            match msg {
+                WM_PAINT => {
+                    PAINTS.fetch_add(1, Ordering::SeqCst);
+                    LRESULT(0)
+                }
+                WM_SIZE => {
+                    SIZE.store(l.0 as usize, Ordering::SeqCst);
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(hwnd, msg, w, l),
+            }
+        }
+        const SUSPEND: usize = 4;
+        const RESUME_AUTOMATIC: usize = 0x12;
+        // SAFETY: a hidden window of this test only, destroyed at the end.
+        unsafe {
+            let hinst = HINSTANCE(GetModuleHandleW(None).expect("module").0);
+            let class = w!("TCP_Win32_Sleep_Test_Class");
+            let wc = WNDCLASSW { lpfnWndProc: Some(wnd_proc), hInstance: hinst, lpszClassName: class, ..Default::default() };
+            assert_ne!(RegisterClassW(&wc), 0);
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("t"), WS_OVERLAPPEDWINDOW, 0, 0, 200, 150, None, None, hinst, None)
+                .expect("window");
+            super::keep_in_work_area(hwnd.0 as isize);
+            let send = |msg, w: usize, l: isize| SendMessageW(hwnd, msg, WPARAM(w), LPARAM(l));
+            let paints = || PAINTS.load(Ordering::SeqCst);
+
+            let before = paints();
+            send(WM_PAINT, 0, 0);
+            assert_eq!(paints(), before + 1);
+
+            SIZE.store(0, Ordering::SeqCst);
+            send(WM_POWERBROADCAST, SUSPEND, 0);
+            send(WM_PAINT, 0, 0);
+            send(WM_SIZE, 0, 77);
+            assert_eq!((paints(), SIZE.load(Ordering::SeqCst)), (before + 1, 0));
+
+            // Awake again: the size it missed arrives, and it draws.
+            send(WM_POWERBROADCAST, RESUME_AUTOMATIC, 0);
+            assert_eq!(SIZE.load(Ordering::SeqCst), 77);
+            send(WM_PAINT, 0, 0);
+            assert_eq!(paints(), before + 2);
+            let _ = DestroyWindow(hwnd);
+        }
     }
 
     #[test]

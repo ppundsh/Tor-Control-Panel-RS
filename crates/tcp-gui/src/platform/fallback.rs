@@ -121,6 +121,18 @@ pub mod notify {
     pub fn show_notification(_title: &str, _message: &str) {}
 }
 
+pub mod fonts {
+    pub fn map_file(_path: &str) -> Option<&'static [u8]> {
+        None
+    }
+}
+
+pub mod locale {
+    pub fn display_language_is_chinese() -> bool {
+        false
+    }
+}
+
 pub mod power {
     pub fn window_shown(_hwnd: isize) -> bool {
         true
@@ -283,6 +295,10 @@ pub mod theme {
     }
 
     pub fn set_native_menu_theme(_dark_mode: bool) {}
+
+    pub fn popup_menu_open() -> bool {
+        false
+    }
 }
 
 pub mod tor_binary {
@@ -361,4 +377,16 @@ pub mod window {
     pub fn apply_backdrop(_hwnd: isize, _dark_mode: bool) {}
 
     pub fn keep_maximized_in_work_area(_hwnd: isize) {}
+
+    pub fn tray_icon_size() -> u32 {
+        32
+    }
+
+    pub fn window_icon_sizes(_hwnd: isize) -> (u32, u32) {
+        (16, 32)
+    }
+
+    pub fn set_window_icons(_hwnd: isize, _small: (u32, &[u8]), _big: (u32, &[u8])) -> bool {
+        false
+    }
 }

@@ -447,3 +447,24 @@ fn lock_time_is_one_of_the_choices() {
         assert_eq!(cfg.book_lock_minutes, 10, "{m}");
     }
 }
+
+/// A copy that cannot be changed still holds the address book: it is reported.
+#[cfg(windows)]
+#[test]
+fn copies_that_cannot_be_cleaned_are_reported() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let d = tmp("copies_held");
+    let f = d.join("settings.toml");
+    let mut cfg = AppConfig::default();
+    cfg.bookmarks.push(site("zqxsite"));
+    cfg.save_atomic(&f).unwrap();
+    let copy = d.join("secrets.dat.123.bak");
+    std::fs::copy(secrets::secrets_path(&f), &copy).unwrap();
+    let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&copy).unwrap();
+    cfg.book_lock = BookLock::Open(Box::new(vault::OpenVault::create("correct horse battery staple").unwrap()));
+    cfg.save_atomic(&f).unwrap();
+    assert_eq!(cfg.book_copies_left, ["secrets.dat.123.bak"]);
+    drop(held);
+    assert!(secrets::strip_address_book_copies(&f).is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}

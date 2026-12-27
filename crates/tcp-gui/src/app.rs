@@ -17,10 +17,9 @@ use crate::views::settings::{
     render_settings_page, HsDescLogEntry, OnionAuthDraft, SettingsAction, SettingsViewParams,
 };
 use crate::views::NavPage;
-use crate::widgets::nav_rail_item;
+use crate::widgets::{hamburger_button, nav_rail_item, title_search_button};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -38,7 +37,7 @@ use tcp_core::models::{
 use tcp_core::parsers::parse_consensus_file;
 use tcp_core::scanner::{scan_relays_tcp, ScanOptions, ScanResult, ScanTarget};
 use tcp_core::tools::{
-    append_log_line, cleanup_old_logs, evaluate_exit_countries, reset_guards_in_state_file,
+    append_log_line, cleanup_old_logs, log_file_path_for_mode, read_log_tail, evaluate_exit_countries, reset_guards_in_state_file,
     ExitCountryQuality, GeoIpDb,
 };
 use tcp_core::torrc::generate_torrc;
@@ -77,6 +76,17 @@ impl TrayStatusKind {
         }
     }
 
+    /// Its icon: only the frame differs. Source: `docs/ui-design.zh-TW.md` 7.1.
+    fn ico(self) -> &'static [u8] {
+        match self {
+            Self::Disconnected => include_bytes!("../../../assets/tor-off.ico"),
+            Self::Connecting => include_bytes!("../../../assets/tor-busy.ico"),
+            Self::Connected => include_bytes!("../../../assets/tor-ok.ico"),
+            Self::Dormant => include_bytes!("../../../assets/tor-idle.ico"),
+            Self::Error => include_bytes!("../../../assets/tor-error.ico"),
+        }
+    }
+
     fn tooltip(self) -> &'static str {
         match self {
             Self::Disconnected => crate::i18n::tr("app.tooltip.tor_control_panel_disconnected"),
@@ -88,95 +98,83 @@ impl TrayStatusKind {
     }
 }
 
-/// Renders a crisp 4x4-supersampled rounded-square status icon with a colored outer border and stylized Tor Onion emblem.
-pub fn render_status_icon_rgba(status: TrayStatusKind, size: u32) -> Vec<u8> {
-    let (border_col, inner_col, accent_leaf): ([f32; 3], [f32; 3], [f32; 3]) = match status {
-        TrayStatusKind::Disconnected => ([148.0, 163.0, 184.0], [20.0, 24.0, 32.0], [203.0, 213.0, 225.0]),
-        TrayStatusKind::Connecting => ([251.0, 191.0, 36.0], [32.0, 24.0, 14.0], [253.0, 230.0, 138.0]),
-        TrayStatusKind::Connected => ([34.0, 197.0, 94.0], [14.0, 28.0, 20.0], [134.0, 239.0, 172.0]),
-        // Indigo, as the dormant status line and the side bar dot.
-        TrayStatusKind::Dormant => ([129.0, 140.0, 248.0], [18.0, 20.0, 38.0], [199.0, 210.0, 254.0]),
-        TrayStatusKind::Error => ([239.0, 68.0, 68.0], [36.0, 16.0, 18.0], [252.0, 165.0, 165.0]),
-    };
+/// One image of an `.ico` file: its size in pixels and its bytes.
+type IcoImage = (u32, &'static [u8]);
 
-    let rounded_box_sdf = |px: f32, py: f32, bx: f32, r: f32| -> f32 {
-        let qx = (px - 0.5).abs() - (bx - r);
-        let qy = (py - 0.5).abs() - (bx - r);
-        (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - r
-    };
+/// The images of an `.ico` file.
+fn ico_images(ico: &'static [u8]) -> impl Iterator<Item = IcoImage> {
+    let count = ico.get(4..6).map_or(0, |b| usize::from(u16::from_le_bytes([b[0], b[1]])));
+    (0..count).filter_map(move |i| {
+        let entry = ico.get(6 + i * 16..22 + i * 16)?;
+        let field = |at: usize| u32::from_le_bytes([entry[at], entry[at + 1], entry[at + 2], entry[at + 3]]) as usize;
+        let px = if entry[0] == 0 { 256 } else { u32::from(entry[0]) };
+        Some((px, ico.get(field(12)..field(12).checked_add(field(8))?)?))
+    })
+}
 
-    let segment_dist = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
-        let abx = bx - ax;
-        let aby = by - ay;
-        let denom = (abx * abx + aby * aby).max(1e-6);
-        let t = (((px - ax) * abx + (py - ay) * aby) / denom).clamp(0.0, 1.0);
-        (px - (ax + abx * t)).hypot(py - (ay + aby * t))
-    };
+/// The icon of a state for `want` pixels. Images are never scaled: without one of that
+/// size it is the nearest, the smaller of two equally near ones.
+fn status_icon(status: TrayStatusKind, want: u32) -> Option<IcoImage> {
+    ico_images(status.ico()).min_by_key(|(px, _)| (px.abs_diff(want), *px))
+}
 
-    let white_col = [248.0_f32, 250.0, 252.0];
-    let violet_col = [192.0_f32, 132.0, 252.0];
-    let s = size as f32;
-    let mut canvas = vec![0u8; (size * size * 4) as usize];
+/// RGBA pixels of an image from `ico_images`.
+fn ico_rgba((px, image): IcoImage) -> Option<Vec<u8>> {
+    // The decoder reads only the largest image of a file: give it a file with this one.
+    let side = (px % 256) as u8;
+    let mut file = vec![0, 0, 1, 0, 1, 0, side, side, 0, 0, 1, 0, 32, 0];
+    file.extend(u32::try_from(image.len()).ok()?.to_le_bytes());
+    file.extend(22u32.to_le_bytes());
+    file.extend(image);
+    let decoded = image::load_from_memory_with_format(&file, image::ImageFormat::Ico).ok()?.into_rgba8();
+    (decoded.dimensions() == (px, px)).then(|| decoded.into_raw())
+}
 
-    const SUB: usize = 4;
-    let inv_samples = 1.0 / ((SUB * SUB) as f32);
+/// The tray icon of a state for `want` pixels.
+fn tray_status_icon(status: TrayStatusKind, want: u32) -> Option<Icon> {
+    let image = status_icon(status, want)?;
+    Icon::from_rgba(ico_rgba(image)?, image.0, image.0).ok()
+}
 
-    for y in 0..size {
-        for x in 0..size {
-            let mut acc_r = 0.0_f32;
-            let mut acc_g = 0.0_f32;
-            let mut acc_b = 0.0_f32;
-            let mut acc_a = 0.0_f32;
+/// The state and the sizes the icons outside the window are shown with.
+#[derive(Default)]
+struct ShownIcons {
+    tray: Option<(TrayStatusKind, u32)>,
+    window: Option<(TrayStatusKind, (u32, u32))>,
+    /// Setting one failed (Explorer restarting, for example): not before this time again.
+    retry_at: Option<Instant>,
+    /// Failing without a break since then, and whether the log already says so.
+    failing: Option<(Instant, bool)>,
+}
 
-            for sy in 0..SUB {
-                for sx in 0..SUB {
-                    let u = (x as f32 + (sx as f32 + 0.5) / (SUB as f32)) / s;
-                    let v = (y as f32 + (sy as f32 + 0.5) / (SUB as f32)) / s;
+/// Failing for this long is no Explorer restart: the log says so, once.
+const ICONS_FAILING_NOTE: Duration = Duration::from_secs(30);
 
-                    let d_outer = rounded_box_sdf(u, v, 0.485, 0.24);
-                    if d_outer > 0.0 {
-                        continue;
-                    }
-                    let d_inner = rounded_box_sdf(u, v, 0.355, 0.12);
-                    let mut col = if d_inner > 0.0 { border_col } else { inner_col };
-
-                    if d_inner <= 0.0 {
-                        // Tor Onion concentric rings centered slightly lower to leave room for the top sprout
-                        let d_c = (u - 0.50).hypot(v - 0.57);
-                        let on_outer_ring = (0.205..=0.268).contains(&d_c);
-                        let on_mid_ring = (0.118..=0.168).contains(&d_c);
-                        let on_core = d_c <= 0.072;
-                        let d_sprout = segment_dist(u, v, 0.49, 0.32, 0.60, 0.20);
-                        let on_sprout = d_sprout <= 0.036;
-
-                        if on_outer_ring || on_core {
-                            col = white_col;
-                        } else if on_mid_ring {
-                            col = violet_col;
-                        } else if on_sprout {
-                            col = accent_leaf;
-                        }
-                    }
-
-                    acc_r += col[0];
-                    acc_g += col[1];
-                    acc_b += col[2];
-                    acc_a += 255.0;
-                }
-            }
-
-            let idx = ((y * size + x) * 4) as usize;
-            if acc_a > 0.0 {
-                let norm = 255.0 / acc_a;
-                canvas[idx] = (acc_r * norm).round().clamp(0.0, 255.0) as u8;
-                canvas[idx + 1] = (acc_g * norm).round().clamp(0.0, 255.0) as u8;
-                canvas[idx + 2] = (acc_b * norm).round().clamp(0.0, 255.0) as u8;
-                canvas[idx + 3] = (acc_a * inv_samples).round().clamp(0.0, 255.0) as u8;
-            }
+/// The program's icon as on the taskbar (its frame has the colour of the connection
+/// state), drawn pixel for pixel in the size nearest to `side`; the texture is kept until
+/// the state or scale changes.
+fn paint_app_icon(ui: &egui::Ui, center: egui::Pos2, side: f32, status: TrayStatusKind) {
+    let ppp = ui.ctx().pixels_per_point();
+    let want = (side * ppp).round().max(1.0) as u32;
+    let Some((px, image)) = status_icon(status, want) else { return };
+    let id = egui::Id::new("title_app_icon");
+    let kept: Option<(TrayStatusKind, u32, egui::TextureHandle)> = ui.ctx().data(|d| d.get_temp(id));
+    let tex = match kept {
+        Some((s, p, tex)) if s == status && p == px => tex,
+        _ => {
+            let Some(rgba) = ico_rgba((px, image)) else { return };
+            let n = px as usize;
+            let img = egui::ColorImage::from_rgba_unmultiplied([n, n], &rgba);
+            let tex = ui.ctx().load_texture("title_app_icon", img, egui::TextureOptions::NEAREST);
+            ui.ctx().data_mut(|d| d.insert_temp(id, (status, px, tex.clone())));
+            tex
         }
-    }
-
-    canvas
+    };
+    let size = px as f32 / ppp;
+    let snap = |v: f32| ((v - size * 0.5) * ppp).round() / ppp;
+    let rect = egui::Rect::from_min_size(egui::pos2(snap(center.x), snap(center.y)), egui::Vec2::splat(size));
+    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    ui.painter().image(tex.id(), rect, uv, egui::Color32::WHITE);
 }
 
 const TRAY_ID_SHOW: &str = "tray_show";
@@ -229,6 +227,12 @@ pub struct TcpApp {
 
     active_page: NavPage,
     sidebar_collapsed: bool,
+    /// The pane's form for the window's width, and whether it is open over the content
+    /// (narrow windows only).
+    nav_mode: crate::shell_layout::NavMode,
+    nav_pane_open: bool,
+    /// The title bar search is unfolded from its button (narrow windows only).
+    title_search_open: bool,
     anim_page: NavPage,
     /// Level shown (page and settings sub-page) and, while it slides out, the one before
     /// it; +1 slides left (to a sub-page), -1 right (to a parent).
@@ -262,6 +266,8 @@ pub struct TcpApp {
     circuits: HashMap<String, CircuitInfo>,
     streams: HashMap<String, StreamInfo>,
     stream_closed_at: HashMap<String, Instant>,
+    /// Programs named in the log for sending Tor traffic through Tor.
+    refused_sources: crate::live_status::RefusedSources,
     selected_circuit_id: Option<String>,
     circuit_manual_selection: bool,
     circuit_view: crate::views::monitor::CircuitView,
@@ -327,6 +333,7 @@ pub struct TcpApp {
     autostart_blocked: bool,
     /// Started at sign-in: go to the tray (or minimize) once the window exists.
     autostart_hide_pending: bool,
+    opened_at: Instant,
     /// Relays page grouping last saved to (or loaded from) the settings.
     relay_list_ui_saved: Option<crate::views::monitor::RelayListUiState>,
     ui_folds_loaded: bool,
@@ -338,7 +345,7 @@ pub struct TcpApp {
     /// "Find a setting" query (title bar) and whether its index was built for it.
     settings_query: String,
     settings_index_built: bool,
-    last_tray_status: TrayStatusKind,
+    shown_icons: ShownIcons,
     tray_rx: std::sync::mpsc::Receiver<MenuEvent>,
     tray_click_rx: std::sync::mpsc::Receiver<()>,
     shared_hwnd: Arc<AtomicIsize>,
@@ -498,6 +505,10 @@ pub struct TcpApp {
     moat_rx: Option<Receiver<MoatJobResult>>,
     /// The automatic built-in update was considered this session.
     moat_auto_checked: bool,
+    fallback_view: crate::views::settings::FallbackView,
+    fallback_rx: Option<Receiver<Result<tcp_core::fallback_dirs::FallbackList, String>>>,
+    /// The age of the fallback directories was checked after connecting.
+    fallback_auto_checked: bool,
     /// Address book icons (host → texture) and their download state.
     bm_icons: HashMap<String, egui::TextureHandle>,
     bm_icon_state: HashMap<String, BmIconState>,
@@ -625,6 +636,17 @@ enum MoatJobResult {
     Map(Result<std::collections::BTreeMap<String, Vec<String>>, String>),
 }
 
+/// Start-up note about a file that could not be read; `what` is the text key of its name.
+fn broken_file_note(what: &'static str, path: &std::path::Path, reason: &str) -> String {
+    let kept = tcp_core::secrets::broken_path(path);
+    crate::trf!(
+        "app.file.broken",
+        what = crate::i18n::tr(what),
+        reason = reason,
+        kept = kept.file_name().unwrap_or_default().to_string_lossy()
+    )
+}
+
 impl TcpApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
@@ -650,7 +672,14 @@ impl TcpApp {
             protect: crate::platform::secrets::protect,
             unprotect: crate::platform::secrets::unprotect,
         });
+        let first_run = !profile.settings_file.exists();
         let (mut cfg, settings_broken) = AppConfig::load_resilient(&profile.settings_file);
+        let saved_language = (!first_run && settings_broken.is_none()).then_some(cfg.general.language.as_str());
+        cfg.general.language =
+            crate::i18n::startup_language(saved_language, crate::platform::locale::display_language_is_chinese());
+        // In use from here on: the messages and the bookmarks made below are in it too.
+        let i18n = TranslationRegistry::load(&exe_dir.join("Data").join("Translations"));
+        crate::i18n::set_current(i18n.get(&cfg.general.language).adv);
         let secrets_notice = match cfg.secrets_status.clone() {
             tcp_core::secrets::SecretsStatus::Ok => None,
             tcp_core::secrets::SecretsStatus::Unreadable { reason, kept } => Some(crate::trf!(
@@ -672,13 +701,16 @@ impl TcpApp {
             }
             (None, prev) => prev,
         };
+        let mut startup_notes: Vec<String> = secrets_notice.into_iter().collect();
         let bridges_text = cfg.network.bridges.join("\n");
-        let mut bridge_cache =
-            tcp_core::bridges::BridgeCache::load(&profile.profile_dir.join(tcp_core::profile::BRIDGE_CACHE_FILE));
+        let cache_path = profile.profile_dir.join(tcp_core::profile::BRIDGE_CACHE_FILE);
+        let (mut bridge_cache, broken) = tcp_core::bridges::BridgeCache::load_resilient(&cache_path);
+        startup_notes.extend(broken.map(|e| broken_file_note("backup.item.bridge_queue", &cache_path, &e)));
         if bridge_cache.ensure_added_timestamps(&cfg.network.bridges) {
-            let _ = bridge_cache.save_atomic(&profile.profile_dir.join(tcp_core::profile::BRIDGE_CACHE_FILE));
+            if let Err(e) = bridge_cache.save_atomic(&cache_path) {
+                startup_notes.push(crate::trf!("app.save_and_apply_config.save_failed", e = e));
+            }
         }
-        let i18n = TranslationRegistry::load(&exe_dir.join("Data").join("Translations"));
 
         let tor_exe = tor_dir.join(crate::platform::TOR_EXE_NAME);
         let detected_ver = if tor_exe.exists() {
@@ -711,7 +743,7 @@ impl TcpApp {
         let shared_hwnd = Arc::new(AtomicIsize::new(hwnd_raw.unwrap_or(0)));
         let tray_ctx = cc.egui_ctx.clone();
         let menu_hwnd = Arc::clone(&shared_hwnd);
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             let needs_show = matches!(
                 event.id.as_ref(),
                 TRAY_ID_SHOW
@@ -730,7 +762,7 @@ impl TcpApp {
             }
             crate::platform::window::wake_hidden_window(hwnd);
             tray_ctx.request_repaint();
-        }));
+        })));
         let click_hwnd = Arc::clone(&shared_hwnd);
         let click_ctx = cc.egui_ctx.clone();
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
@@ -779,32 +811,21 @@ impl TcpApp {
         }
         let last_checked_channel = cfg.general.tor_release_channel;
         let templates_path = profile.profile_dir.join(tcp_core::profile::FILTER_TEMPLATES_FILE);
-        let template_store = FilterTemplateStore::load_or_default(&templates_path);
+        let (template_store, broken) = FilterTemplateStore::load_resilient(&templates_path);
+        startup_notes.extend(broken.map(|e| broken_file_note("backup.item.filter_templates", &templates_path, &e)));
         if !cfg.general.log_write_file {
             cfg.general.log_auto_clear_on_start = true;
-        } else if cfg.general.log_auto_delete_hours > 0 {
+        } else {
             let _ = cleanup_old_logs(&profile.profile_dir, cfg.general.log_auto_delete_hours);
         }
-        let panel_log = Self::panel_log_path(&profile.profile_dir);
+        let panel_log = log_file_path_for_mode(&profile.profile_dir, cfg.general.log_split_mode);
         let initial_logs: Vec<String> = if !cfg.general.log_write_file {
             Vec::new()
         } else if cfg.general.log_auto_clear_on_start {
             let _ = std::fs::remove_file(&panel_log);
             Vec::new()
-        } else if let Ok(content) = std::fs::read_to_string(&panel_log) {
-            let mut lines: Vec<String> = content
-                .lines()
-                .filter(|l| !l.is_empty())
-                .map(ToString::to_string)
-                .collect();
-            let cap = cfg.general.max_log_lines.max(200);
-            if lines.len() > cap {
-                let drop_n = lines.len() - cap;
-                lines.drain(0..drop_n);
-            }
-            lines
         } else {
-            Vec::new()
+            read_log_tail(&panel_log, cfg.general.max_log_lines.max(200))
         };
 
         let (hs_prom_tx, hs_prom_rx) = std_mpsc::channel();
@@ -834,6 +855,9 @@ impl TcpApp {
             hwnd_raw,
             active_page: NavPage::Status,
             sidebar_collapsed: false,
+            nav_mode: crate::shell_layout::NavMode::Expanded,
+            nav_pane_open: false,
+            title_search_open: false,
             anim_page: NavPage::Status,
             anim_level: (NavPage::Status, None),
             level_prev: None,
@@ -860,6 +884,7 @@ impl TcpApp {
             circuits: HashMap::new(),
             streams: HashMap::new(),
             stream_closed_at: HashMap::new(),
+            refused_sources: Default::default(),
             selected_circuit_id: None,
             circuit_manual_selection: false,
             circuit_view: crate::views::monitor::CircuitView::default(),
@@ -920,8 +945,9 @@ impl TcpApp {
             settings_query: String::new(),
             settings_index_built: false,
             autostart_blocked: false,
+            opened_at: Instant::now(),
             autostart_hide_pending: std::env::args().any(|a| a == crate::platform::autostart::AUTOSTART_ARG),
-            last_tray_status: TrayStatusKind::Disconnected,
+            shown_icons: ShownIcons::default(),
             tray_rx,
             tray_click_rx,
             shared_hwnd,
@@ -1020,13 +1046,16 @@ impl TcpApp {
             moat_view: crate::views::settings::MoatView::default(),
             moat_rx: None,
             moat_auto_checked: false,
+            fallback_view: crate::views::settings::FallbackView::default(),
+            fallback_rx: None,
+            fallback_auto_checked: false,
             bm_icons: HashMap::new(),
             bm_icon_state: HashMap::new(),
             bm_icon_tx,
             bm_icon_rx,
             session_ctrl_password: zeroize::Zeroizing::new(String::new()),
             session_proxy_conf: None,
-            secrets_notice,
+            secrets_notice: (!startup_notes.is_empty()).then(|| startup_notes.join("\n\n")),
             acl_rx: None,
             tb_started_here: false,
             tb_child: None,
@@ -1070,6 +1099,7 @@ impl TcpApp {
         app.seed_official_bookmarks();
 
         app.builtin_cache = tcp_core::moat::BuiltinBridgesCache::load(&app.builtin_cache_path());
+        app.fallback_view.cache = tcp_core::fallback_dirs::FallbackCache::load(&app.fallback_cache_path());
         app.load_scan_cache();
         app.public_ip_cache = load_public_ip_cache(&app.public_ip_cache_path());
         app.uptime_tracker = tcp_core::uptime_tracker::UptimeTracker::load(&app.uptime_tracker_path());
@@ -1084,7 +1114,12 @@ impl TcpApp {
             // Opt-in only (user accepted the risk notice): direct HTTPS request.
             app.trigger_online_version_check(&cc.egui_ctx, false);
         }
-        if app.cfg.general.auto_connect_on_start {
+        let resumed = crate::display_reset::resumed();
+        if resumed.is_some() {
+            app.push_log(crate::i18n::tr("app.display_reset").to_string());
+        }
+        // After a display reset Tor goes on as it was, whatever the setting for a normal start.
+        if resumed.map_or(app.cfg.general.auto_connect_on_start, |r| r.start_tor) {
             app.start_tor();
         }
         app
@@ -1601,7 +1636,7 @@ impl TcpApp {
         match crate::platform::tor_binary::keygen_family(&self.tor_dir.join(crate::platform::TOR_EXE_NAME), &key_dir, &name) {
             Ok(id) => {
                 self.cfg.server.family_id = id;
-                let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                self.save_settings();
                 let msg = crate::trf!(
                     "app.family_key.generated",
                     file = format!("{name}.secret_family_key"),
@@ -1676,7 +1711,7 @@ impl TcpApp {
                     crate::views::strategy::OnionooGate::AsGroups => crate::views::monitor::set_relay_group_by_as(ctx),
                 }
                 self.cfg.general.enable_onionoo_api = true;
-                let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                self.save_settings();
                 self.onionoo_wanted = true;
                 self.onionoo_gate_pending = Some(gate);
                 if !self.onionoo_batch_running {
@@ -1839,7 +1874,7 @@ impl TcpApp {
             // Refreshed within the strategy, so the lists still match it.
             self.cfg.strategy.applied_sig = self.cfg.lists.selection_signature();
         }
-        let _ = self.cfg.save_atomic(&self.profile.settings_file);
+        self.save_settings();
         let msg = crate::trf!("app.update_recommendations.recommendations_updated_added_removed_manually_added", a0 = if manual { "" } else { crate::i18n::tr("app.update_recommendations.automatic") }, a1 = total.added, a2 = total.removed, a3 = if total.newly_dismissed > 0 {
                 crate::trf!("app.update_recommendations.recommendations_you_removed_by_hand_remembered", a0 = total.newly_dismissed)
             } else {
@@ -2564,7 +2599,7 @@ impl TcpApp {
             && tcp_core::clock::unix_now_u64().saturating_sub(u.last_check_unix) >= 86_400;
         if due {
             self.cfg.general.app_update.last_check_unix = tcp_core::clock::unix_now_u64();
-            let _ = self.cfg.save_atomic(&self.profile.settings_file);
+            self.save_settings();
             self.start_app_update(ctx, false, true);
         }
     }
@@ -2776,16 +2811,12 @@ impl TcpApp {
         });
     }
 
-    fn panel_log_path(profile_dir: &Path) -> PathBuf {
-        profile_dir.join("tor_panel.log")
-    }
-
     fn push_log_to(
         logs: &mut Vec<String>,
         profile_dir: &Path,
         max_lines: usize,
         limit_lines: bool,
-        write_file: bool,
+        write_file: Option<tcp_core::config::LogSplitMode>,
         msg: impl Into<String>,
     ) {
         let s = msg.into();
@@ -2808,14 +2839,8 @@ impl TcpApp {
             let drop_n = (logs.len() + 1 - cap).max(cap / 10);
             logs.drain(0..drop_n.min(logs.len()));
         }
-        if write_file {
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(Self::panel_log_path(profile_dir))
-            {
-                let _ = writeln!(f, "{formatted}");
-            }
+        if let Some(mode) = write_file {
+            let _ = append_log_line(profile_dir, mode, &formatted);
         }
         logs.push(formatted);
     }
@@ -2924,7 +2949,7 @@ impl TcpApp {
             &self.profile.profile_dir,
             self.cfg.general.max_log_lines,
             self.cfg.general.log_limit_lines,
-            self.cfg.general.log_write_file,
+            self.cfg.general.log_write_file.then_some(self.cfg.general.log_split_mode),
             msg,
         );
     }
@@ -2953,7 +2978,7 @@ impl TcpApp {
             // again next time (the edits were never applied).
             if self.nav_last.0 == NavPage::NodeSelection && self.active_page != NavPage::NodeSelection && self.cfg.strategy.revert_unapplied() {
                 self.strategy_confirm = None;
-                let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                self.save_settings();
             }
             self.nav_last = cur;
         }
@@ -3217,7 +3242,7 @@ impl TcpApp {
                 self.bm_direct_pending = None;
                 if ok {
                     self.cfg.bookmark_direct_warned = true;
-                    let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                    self.save_settings();
                     ctx.open_url(egui::OpenUrl::new_tab(url));
                 }
             }
@@ -3263,7 +3288,7 @@ impl TcpApp {
                 self.push_seed_bookmark(name, web, onion, crate::i18n::tr(group), crate::i18n::tr(desc));
             }
             self.cfg.bookmarks_seeded = true;
-            let _ = self.cfg.save_atomic(&self.profile.settings_file);
+            self.save_settings();
         }
     }
 
@@ -3286,14 +3311,21 @@ impl TcpApp {
     fn sync_onion_auth(&mut self) {
         let Some(tx) = self.ctrl_cmd_tx.clone() else { return };
         let now: HashSet<String> = self.cfg.onion_auth_keys.iter().map(|k| k.onion_id.clone()).collect();
-        for gone in self.pushed_auth_ids.difference(&now) {
-            let _ = tx.try_send(ControlCommand::OnionClientAuthRemove(gone.clone()));
-        }
+        let mut cmds: Vec<ControlCommand> =
+            self.pushed_auth_ids.difference(&now).map(|gone| ControlCommand::OnionClientAuthRemove(gone.clone())).collect();
         for k in &self.cfg.onion_auth_keys {
             if let Some(b64) = tcp_core::onion_auth::key_base64(&k.key) {
-                let _ = tx.try_send(ControlCommand::OnionClientAuthAdd { onion_id: k.onion_id.clone(), key_base64: b64 });
+                cmds.push(ControlCommand::OnionClientAuthAdd { onion_id: k.onion_id.clone(), key_base64: b64 });
             }
         }
+        // There may be more than the channel has room for.
+        self.rt.spawn(async move {
+            for c in cmds {
+                if tx.send(c).await.is_err() {
+                    break;
+                }
+            }
+        });
         self.pushed_auth_ids = now;
     }
 
@@ -3475,7 +3507,7 @@ impl TcpApp {
         self.assist_override = None;
         self.assist_kind = None;
         self.assist_success_prompt = None;
-        let _ = self.cfg.save_atomic(&self.profile.settings_file);
+        self.save_settings();
     }
 
     fn favicon_dir(&self) -> PathBuf {
@@ -3922,7 +3954,7 @@ impl TcpApp {
                 let kinds = map.len();
                 let all_lines: Vec<String> = map.values().flatten().cloned().collect();
                 if self.bridge_cache.reset_fail_streaks(&all_lines) {
-                    let _ = self.bridge_cache.save_atomic(&self.bridge_cache_path());
+                    self.save_bridge_cache();
                 }
                 self.builtin_cache = tcp_core::moat::BuiltinBridgesCache {
                     fetched_unix: tcp_core::clock::unix_now_u64(),
@@ -3985,6 +4017,70 @@ impl TcpApp {
         self.cfg.network.moat_route = tcp_core::config::MoatRouteMode::ViaTor;
         self.start_moat_job(ctx, crate::views::settings::MoatJobKind::Builtin, true);
         self.cfg.network.moat_route = saved;
+    }
+
+    fn fallback_cache_path(&self) -> PathBuf {
+        self.profile.profile_dir.join(tcp_core::profile::FALLBACK_DIRS_FILE)
+    }
+
+    /// Fetches the official list of fallback directories, through Tor only.
+    fn start_fallback_update(&mut self, ctx: &egui::Context) {
+        if self.fallback_rx.is_some() || !matches!(self.tor_state, TorProcessState::Running) {
+            return;
+        }
+        self.fallback_view.busy = true;
+        self.fallback_view.status.clear();
+        let proxy = format!("socks5://127.0.0.1:{}", self.cfg.network.socks_port);
+        let (tx, rx) = std_mpsc::channel();
+        self.fallback_rx = Some(rx);
+        let rctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(tcp_core::fallback_dirs::fetch(&proxy));
+            rctx.request_repaint();
+        });
+    }
+
+    fn poll_fallback_update(&mut self) {
+        let Some(rx) = &self.fallback_rx else { return };
+        let res = match rx.try_recv() {
+            Ok(res) => res,
+            Err(std_mpsc::TryRecvError::Empty) => return,
+            Err(std_mpsc::TryRecvError::Disconnected) => Err("—".to_string()),
+        };
+        self.fallback_rx = None;
+        self.fallback_view.busy = false;
+        self.fallback_view.status_ok = res.is_ok();
+        match res {
+            Ok(list) => {
+                let n = list.lines.len();
+                let changed = self.fallback_view.cache.update(list, tcp_core::clock::unix_now_u64());
+                if let Err(e) = self.fallback_view.cache.save_atomic(&self.fallback_cache_path()) {
+                    self.push_log(crate::trf!("app.fallback.save_failed", e = e));
+                }
+                self.fallback_view.status = if changed {
+                    self.push_log(crate::trf!("app.fallback.updated", n = n));
+                    crate::trf!("settings.lists.fb_updated", n = n)
+                } else {
+                    crate::i18n::tr("settings.lists.fb_up_to_date").to_string()
+                };
+            }
+            Err(e) => {
+                self.push_log(crate::trf!("app.fallback.failed", e = e));
+                self.fallback_view.status = crate::trf!("settings.moat.failed", e = e);
+            }
+        }
+    }
+
+    /// After Tor connects: refresh the built-in fallback directories when they are in
+    /// use and were last fetched a while ago.
+    fn maybe_auto_update_fallback(&mut self, ctx: &egui::Context) {
+        if self.fallback_auto_checked || !tcp_core::outbound::fallback_update_on(&self.cfg) {
+            return;
+        }
+        self.fallback_auto_checked = true;
+        if self.fallback_view.cache.is_old(tcp_core::clock::unix_now_u64()) {
+            self.start_fallback_update(ctx);
+        }
     }
 
     fn bridge_cache_path(&self) -> PathBuf {
@@ -4233,7 +4329,7 @@ impl TcpApp {
             return;
         };
         let streak = self.bridge_cache.record_health(&key, ok);
-        let _ = self.bridge_cache.save_atomic(&self.bridge_cache_path());
+        self.save_bridge_cache();
         let max = self.cfg.network.bridge_max_dir_errors;
         if !ok && max > 0 && streak == max && self.cfg.network.exclude_unsuitable_bridges {
             if self.cfg.network.bridge_mode == tcp_core::config::BridgeMode::BuiltIn {
@@ -4287,7 +4383,14 @@ impl TcpApp {
     fn sync_bridge_added_timestamps(&mut self) {
         let lines = self.configured_bridge_lines();
         if self.bridge_cache.ensure_added_timestamps(&lines) {
-            let _ = self.bridge_cache.save_atomic(&self.bridge_cache_path());
+            self.save_bridge_cache();
+        }
+    }
+
+    /// Notes when each custom fallback directory was added, for the page that lists them.
+    fn sync_fallback_dates(&mut self) {
+        if self.bridge_cache.sync_fallback_dirs(self.cfg.network.fallback_dirs.iter().map(String::as_str)) {
+            self.save_bridge_cache();
         }
     }
 
@@ -4297,6 +4400,36 @@ impl TcpApp {
             self.sync_bridge_added_timestamps();
             self.push_log(format!("[TCP] {}", self.bridge_file_status));
         }
+    }
+
+    /// Saves the settings; a failure is shown and logged.
+    fn save_settings(&mut self) {
+        if let Err(e) = self.cfg.save_atomic(&self.profile.settings_file) {
+            self.report_save_error(&e.to_string());
+        }
+    }
+
+    /// Saves the spare bridges and what is known about the bridges.
+    fn save_bridge_cache(&mut self) {
+        let path = self.bridge_cache_path();
+        if let Err(e) = self.bridge_cache.save_atomic(&path) {
+            self.report_save_error(&e.to_string());
+        }
+    }
+
+    fn report_save_error(&mut self, e: &str) {
+        let msg = crate::trf!("app.save_and_apply_config.save_failed", e = e);
+        // While the message is on screen the same failure is not logged again.
+        if self.save_banner != msg {
+            self.push_log(format!("[TCP] {msg}"));
+        }
+        self.save_banner = msg;
+    }
+
+    /// Copies of `secrets.dat` that still hold the address book after it was encrypted.
+    fn book_copies_note(&mut self) -> Option<String> {
+        let left = std::mem::take(&mut self.cfg.book_copies_left);
+        (!left.is_empty()).then(|| crate::trf!("lock.copies_left", files = left.join(", ")))
     }
 
     fn save_and_apply_config(&mut self) {
@@ -4569,7 +4702,7 @@ impl TcpApp {
         if !self.cfg.general.log_write_file || self.cfg.general.log_auto_clear_on_start {
             self.logs.clear();
             if self.cfg.general.log_write_file {
-                let _ = std::fs::remove_file(Self::panel_log_path(&self.profile.profile_dir));
+                let _ = std::fs::remove_file(log_file_path_for_mode(&self.profile.profile_dir, self.cfg.general.log_split_mode));
             }
         }
 
@@ -4599,6 +4732,10 @@ impl TcpApp {
         }
         if self.assist_override.is_some() {
             torrc_cfg.network.use_bridges = true;
+        }
+        if torrc_cfg.network.fallback_dirs_source == tcp_core::config::FallbackDirSource::BuiltIn {
+            torrc_cfg.network.fallback_dirs = self.fallback_view.cache.active().lines.clone();
+            torrc_cfg.network.fallback_dirs_source = tcp_core::config::FallbackDirSource::Custom;
         }
         // Control port password: a fresh random one per run unless a fixed one is kept.
         if self.cfg.network.control_auth_mode == ControlAuthMode::HashedPassword {
@@ -4739,7 +4876,7 @@ impl TcpApp {
                 .saturating_add(self.traffic.session_tx);
             self.traffic.session_rx = 0;
             self.traffic.session_tx = 0;
-            let _ = self.cfg.save_atomic(&self.profile.settings_file);
+            self.save_settings();
         }
         self.traffic.circ_cell_read = 0;
         self.traffic.circ_cell_written = 0;
@@ -4785,6 +4922,7 @@ impl TcpApp {
         }
         self.streams.shrink_to_fit();
         self.stream_closed_at.clear();
+        self.refused_sources = Default::default();
         self.stream_closed_at.shrink_to_fit();
         self.circs_with_streams.clear();
         self.circs_with_streams.shrink_to_fit();
@@ -4847,22 +4985,23 @@ impl TcpApp {
         // Room for a few minutes of events while the window is hidden and not drained,
         // so reading from Tor does not stall.
         let (ev_tx, ev_rx) = tokio_mpsc::channel(16384);
-        let (cmd_tx, cmd_rx) = tokio_mpsc::channel(64);
         self.ctrl_event_rx = Some(ev_rx);
         // Queued before authentication; sent once the control connection is up.
+        let mut first = Vec::new();
         if let Some(pairs) = &self.session_proxy_conf {
-            let _ = cmd_tx.try_send(ControlCommand::SetConf(pairs.clone()));
+            first.push(ControlCommand::SetConf(pairs.clone()));
         }
         // Client authorization keys live in tor's memory only (never in a plain file).
         for k in &self.cfg.onion_auth_keys {
             if let Some(b64) = tcp_core::onion_auth::key_base64(&k.key) {
-                let _ = cmd_tx.try_send(ControlCommand::OnionClientAuthAdd { onion_id: k.onion_id.clone(), key_base64: b64 });
+                first.push(ControlCommand::OnionClientAuthAdd { onion_id: k.onion_id.clone(), key_base64: b64 });
             }
         }
         self.pushed_auth_ids = self.cfg.onion_auth_keys.iter().map(|k| k.onion_id.clone()).collect();
-        let _ = cmd_tx.try_send(ControlCommand::SetSourceLookup(std::sync::Arc::new(crate::platform::net::source_program)));
+        first.push(ControlCommand::SetSourceLookup(std::sync::Arc::new(crate::platform::net::source_program)));
         let iso = self.app_iso_wanted();
-        let _ = cmd_tx.try_send(ControlCommand::SetAppIsolation(iso.0, iso.1));
+        first.push(ControlCommand::SetAppIsolation(iso.0, iso.1));
+        let (cmd_tx, cmd_rx) = tcp_core::control::command_channel(first, 64);
         self.app_iso_sent = Some(iso);
         self.ctrl_cmd_tx = Some(cmd_tx);
 
@@ -5262,6 +5401,7 @@ impl TcpApp {
     fn poll_background(&mut self, ctx: &egui::Context) {
         self.refresh_active_exits();
         self.poll_moat();
+        self.poll_fallback_update();
         self.poll_ephemeral();
         self.poll_tor_browser_exit();
         self.rotate_failing_bridges();
@@ -5453,13 +5593,6 @@ impl TcpApp {
             {
                 self.logs.remove(0);
             }
-            if self.cfg.general.log_write_file {
-                let _ = append_log_line(
-                    &self.profile.profile_dir,
-                    self.cfg.general.log_split_mode,
-                    &line,
-                );
-            }
             self.push_log(line);
         }
 
@@ -5578,6 +5711,7 @@ impl TcpApp {
                         }
                     }
                     ControlEvent::Stream(mut s) => {
+                        let refused = tcp_core::control::is_tor_over_tor_refusal(&s);
                         let masked_target = tcp_core::sanitize::mask_target(&s.target);
                         Self::redact_in_place(&mut s.target, masked_target);
                         let masked_user = tcp_core::sanitize::mask_socks_username(&s.socks_username);
@@ -5595,6 +5729,10 @@ impl TcpApp {
                             if s.purpose.is_empty() {
                                 s.purpose = prev.purpose.clone();
                             }
+                        }
+                        if refused {
+                            let program = crate::views::monitor::program_label(&s.source_app);
+                            live_logs.extend(self.refused_sources.log_line(&program, &s.source_addr, Instant::now()));
                         }
                         if s.status == "CLOSED" || s.status == "FAILED" {
                             self.stream_closed_at
@@ -5661,7 +5799,7 @@ impl TcpApp {
                             &self.profile.profile_dir,
                             self.cfg.general.max_log_lines,
                             self.cfg.general.log_limit_lines,
-                            self.cfg.general.log_write_file,
+                            self.cfg.general.log_write_file.then_some(self.cfg.general.log_split_mode),
                             log_line,
                         );
                     }
@@ -5706,7 +5844,7 @@ impl TcpApp {
                         &self.profile.profile_dir,
                         self.cfg.general.max_log_lines,
                         self.cfg.general.log_limit_lines,
-                        self.cfg.general.log_write_file,
+                        self.cfg.general.log_write_file.then_some(self.cfg.general.log_split_mode),
                         n,
                     ),
             }
@@ -5770,6 +5908,7 @@ impl TcpApp {
                 let _ = tx.try_send(ControlCommand::RefreshStatus);
             }
             self.maybe_auto_update_builtin(ctx);
+            self.maybe_auto_update_fallback(ctx);
             if self.pending_quick_exit_apply {
                 if let Some(cc) = self.quick_exit_country.clone() {
                     self.apply_quick_exit_action(QuickExitAction::SelectCountry(cc));
@@ -5948,7 +6087,7 @@ impl TcpApp {
                             if !self.cfg.general.onionoo_uptime_auto_defaulted {
                                 self.cfg.general.onionoo_uptime_auto_defaulted = true;
                                 self.cfg.general.onionoo_uptime_auto = true;
-                                let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                                self.save_settings();
                             }
                             self.onionoo_uptime_unix = now;
                             self.onionoo_uptime_wire_bytes = full.wire_bytes;
@@ -5991,7 +6130,7 @@ impl TcpApp {
                             if !self.cfg.general.onionoo_auto_defaulted {
                                 self.cfg.general.onionoo_auto_defaulted = true;
                                 self.cfg.general.onionoo_auto_update = true;
-                                let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                                self.save_settings();
                             }
                             self.onionoo_full_unix = now;
                             self.onionoo_full_bytes = full.details_bytes;
@@ -6102,26 +6241,7 @@ impl TcpApp {
             self.last_dormant = None;
         }
 
-        // Sync Tray & Taskbar Status Icon Border
-        let cur_tray_status = TrayStatusKind::from_state(&self.tor_state, self.health.dormant == Some(true));
-        if cur_tray_status != self.last_tray_status {
-            self.last_tray_status = cur_tray_status;
-            if let Some(tray) = &self.tray_icon {
-                let rgba_32 = render_status_icon_rgba(cur_tray_status, 32);
-                if let Ok(ic) = Icon::from_rgba(rgba_32, 32, 32) {
-                    let _ = tray.set_icon(Some(ic));
-                }
-                let _ = tray.set_tooltip(Some(cur_tray_status.tooltip()));
-            }
-            let rgba_64 = render_status_icon_rgba(cur_tray_status, 64);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(
-                egui::IconData {
-                    rgba: rgba_64,
-                    width: 64,
-                    height: 64,
-                },
-            ))));
-        }
+        self.sync_status_icons();
 
         // Poll Tray Left-Click & Menu Events
         let mut restored_by_click = false;
@@ -6301,6 +6421,10 @@ impl TcpApp {
     }
 
     fn rebuild_tray_menu_if_needed(&mut self) {
+        // Replacing the menu destroys the one on screen; done once it is closed.
+        if crate::platform::theme::popup_menu_open() {
+            return;
+        }
         let sig = self.build_tray_menu_signature();
         if sig == self.last_tray_menu_sig {
             return;
@@ -6466,6 +6590,55 @@ impl TcpApp {
         self.rebuild_tray_menu_if_needed();
     }
 
+    /// Shows the state in the tray and on the taskbar; the icons change with the state and
+    /// with the scale of the screen.
+    fn sync_status_icons(&mut self) {
+        if self.shown_icons.retry_at.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        self.shown_icons.retry_at = None;
+        let status = TrayStatusKind::from_state(&self.tor_state, self.health.dormant == Some(true));
+        let mut failed = false;
+        if let Some(tray) = &self.tray_icon {
+            let want = (status, crate::platform::window::tray_icon_size());
+            if self.shown_icons.tray != Some(want) {
+                let set = tray_status_icon(status, want.1).is_some_and(|icon| tray.set_icon(Some(icon)).is_ok())
+                    && tray.set_tooltip(Some(status.tooltip())).is_ok();
+                if set {
+                    self.shown_icons.tray = Some(want);
+                }
+                failed |= !set;
+            }
+        }
+        // The window exists before its first frame, so it opens with the right icon.
+        let hwnd = resolve_tray_hwnd(&self.shared_hwnd);
+        if hwnd != 0 {
+            let want = (status, crate::platform::window::window_icon_sizes(hwnd));
+            if self.shown_icons.window != Some(want) {
+                let (small, big) = want.1;
+                let set = status_icon(status, small)
+                    .zip(status_icon(status, big))
+                    .is_some_and(|(small, big)| crate::platform::window::set_window_icons(hwnd, small, big));
+                if set {
+                    self.shown_icons.window = Some(want);
+                }
+                failed |= !set;
+            }
+        }
+        if !failed {
+            self.shown_icons.failing = None;
+            return;
+        }
+        let now = Instant::now();
+        self.shown_icons.retry_at = Some(now + Duration::from_secs(1));
+        let (since, noted) = self.shown_icons.failing.unwrap_or((now, false));
+        let note = !noted && now.duration_since(since) >= ICONS_FAILING_NOTE;
+        self.shown_icons.failing = Some((since, noted || note));
+        if note {
+            self.push_log(crate::i18n::tr("app.status_icons.not_updated").to_string());
+        }
+    }
+
     /// Called every frame while the window is hidden or minimized.
     fn enter_background(&mut self, ctx: &egui::Context) {
         self.window_hidden.store(true, Ordering::Release);
@@ -6526,8 +6699,208 @@ impl TcpApp {
         self.cfg.scanner.relay_list_group_by = cur.group_by.clone();
         self.cfg.scanner.relay_list_groups_collapsed = cur.collapsed;
         self.cfg.scanner.relay_list_group_toggled = cur.toggled.clone();
-        let _ = self.cfg.save_atomic(&self.profile.settings_file);
+        self.save_settings();
         self.relay_list_ui_saved = Some(cur);
+    }
+
+    /// The navigation pane: menu button with version and status, then the pages.
+    /// `collapsed` draws icons only.
+    fn nav_pane_contents(&mut self, ui: &mut egui::Ui, palette: &FluentPalette, t: &crate::i18n::Texts, collapsed: bool) {
+        let palette = *palette;
+        // Hamburger collapse toggle + version & status indicator row (CBX Shell style)
+        let (dot_col, st_txt) = match self.tor_state {
+            TorProcessState::Stopped => (palette.text_secondary, crate::i18n::tr("app.update.ready")),
+            TorProcessState::Starting | TorProcessState::Bootstrapping { .. } => {
+                (palette.status_warn, crate::i18n::tr("app.update.connecting"))
+            }
+            // Connected and downloading the relay data: say so (accent colour).
+            TorProcessState::Running if self.onionoo_batch_running => {
+                (palette.accent, crate::i18n::tr("app.update.syncing"))
+            }
+            TorProcessState::Running if self.health.dormant == Some(true) => {
+                (crate::theme_win11::dormant_color(palette.dark), crate::i18n::tr("app.update.dormant"))
+            }
+            TorProcessState::Running => (palette.status_ok, crate::i18n::tr("app.update.connected")),
+            TorProcessState::Error(_) => (palette.status_err, crate::i18n::tr("app.update.error")),
+        };
+        let ver_txt = self
+            .version_check
+            .current_version
+            .map(|v| format!("{v}"))
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        ui.horizontal(|ui| {
+            if collapsed {
+                // Center the button over the centered rail icons below.
+                ui.add_space(((ui.available_width() - 34.0) * 0.5).max(0.0));
+            }
+            if hamburger_button(ui, &palette, collapsed) {
+                if self.nav_mode == crate::shell_layout::NavMode::Expanded {
+                    self.sidebar_collapsed = !self.sidebar_collapsed;
+                } else {
+                    self.nav_pane_open = !self.nav_pane_open;
+                }
+                ui.ctx().request_repaint();
+            }
+
+            if !collapsed {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!("{ver_txt} •"))
+                        .size(12.0)
+                        .color(palette.text_secondary),
+                );
+                // Fixed rail width: a longer status must never widen the rail,
+                // so the text is cut to the space left (full text on hover).
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("● {st_txt}")).size(12.0).color(dot_col),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(st_txt);
+            }
+        });
+        if collapsed {
+            // Collapsed rail: status dot centered under the button, details on hover.
+            let (dot_rect, dot_resp) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), egui::Sense::hover());
+            ui.painter().circle_filled(dot_rect.center(), 4.0, dot_col);
+            dot_resp.on_hover_text(format!("{ver_txt} · {st_txt}"));
+        }
+        ui.add_space(6.0);
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let mut active_rect: Option<egui::Rect> = None;
+            let mut rail = |ui: &mut egui::Ui, page: NavPage, icon: &str, label: &str| {
+                let is_sel = self.active_page == page;
+                let resp = nav_rail_item(ui, &palette, is_sel, icon, label, collapsed);
+                if resp.clicked() {
+                    self.active_page = page;
+                    self.nav_pane_open = false;
+                    // The side menu opens a section at its first level.
+                    self.settings_sub = None;
+                    active_rect = Some(resp.rect);
+                } else if is_sel && active_rect.is_none() {
+                    active_rect = Some(resp.rect);
+                }
+            };
+
+            if !collapsed {
+                ui.label(egui::RichText::new(t.nav_monitor).size(11.5).color(palette.text_secondary));
+                ui.add_space(3.0);
+            }
+            rail(ui, NavPage::Status, "📊", t.status);
+            rail(ui, NavPage::Log, "📜", t.log);
+            rail(ui, NavPage::Circuits, crate::widgets::NAV_ICON_CIRCUITS, t.circuits);
+            rail(ui, NavPage::HiddenServices, "🧅", t.hidden_services);
+            rail(ui, NavPage::Bookmarks, "🔖", crate::i18n::tr("bookmarks.nav"));
+
+            ui.add_space(8.0);
+            if !collapsed {
+                ui.label(egui::RichText::new(t.nav_settings).size(11.5).color(palette.text_secondary));
+                ui.add_space(3.0);
+            }
+            rail(ui, NavPage::General, "⚙", t.general);
+            rail(ui, NavPage::Network, "🛡", t.network);
+            rail(ui, NavPage::Bridges, "🌉", crate::i18n::tr("app.update.bridges"));
+            rail(ui, NavPage::NodeSelection, "🧭", crate::i18n::tr("strategy.nav"));
+            if self.cfg.strategy.advanced_mode {
+                rail(ui, NavPage::Relays, "🌐", t.relays);
+            }
+            rail(ui, NavPage::Lists, "🔑", t.lists);
+
+            ui.add_space(8.0);
+            if !collapsed {
+                ui.label(egui::RichText::new(t.nav_info).size(11.5).color(palette.text_secondary));
+                ui.add_space(3.0);
+            }
+            rail(ui, NavPage::AboutSbom, "📦", t.about_sbom);
+
+            if let Some(rect) = active_rect {
+                crate::widgets::draw_nav_rail_pill(
+                    ui,
+                    &palette,
+                    egui::Id::new(("nav_page", self.active_page as usize)),
+                    rect,
+                );
+            }
+        });
+    }
+
+    /// The full pane over the content (narrow windows). Picking a page, a click outside,
+    /// or Esc closes it. `open_t` runs from 0 (closed) to 1.
+    fn nav_pane_overlay(&mut self, ctx: &egui::Context, palette: &FluentPalette, t: &crate::i18n::Texts, open_t: f32) {
+        use crate::shell_layout::{NavMode, PANE_W, RAIL_W};
+        let screen = ctx.screen_rect();
+        let minimal = self.nav_mode == NavMode::Minimal;
+        // Icons stay where they are: over the column the pane starts below the title bar;
+        // without one it covers the title bar too, its menu button over the bar's own.
+        let (top, from_w, pad_top) = if minimal { (screen.top(), 0.0, 7.0) } else { (screen.top() + 44.0, RAIL_W, 6.0) };
+        let w = egui::lerp(from_w..=PANE_W, open_t);
+        let pane = egui::Rect::from_min_max(egui::pos2(screen.left(), top), egui::pos2(screen.left() + w, screen.bottom()));
+        // A click on the content only closes the pane. The title bar keeps working.
+        let below_bar = egui::Rect::from_min_max(egui::pos2(screen.left(), screen.top() + 44.0), screen.max);
+        crate::widgets::mark_popup_backdrop_active(ctx);
+        egui::Area::new(egui::Id::new("nav_pane_backdrop"))
+            .order(egui::Order::Foreground)
+            .constrain(false)
+            .fixed_pos(below_bar.min)
+            .show(ctx, |ui| ui.allocate_exact_size(below_bar.size(), egui::Sense::click_and_drag()));
+        let layer = egui::Area::new(egui::Id::new("nav_pane_overlay"))
+            .order(egui::Order::Foreground)
+            .constrain(false)
+            .fixed_pos(pane.min)
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(pane.size(), egui::Sense::click_and_drag());
+                let (fill, edge) = if palette.dark {
+                    (egui::Color32::from_rgb(32, 32, 32), crate::theme_win11::rgba(255, 255, 255, 18))
+                } else {
+                    (egui::Color32::from_rgb(243, 243, 243), crate::theme_win11::rgba(0, 0, 0, 24))
+                };
+                let cr = egui::CornerRadius { nw: 0, ne: 8, sw: 0, se: 8 };
+                let shadow = egui::Shadow {
+                    offset: [2, 0],
+                    blur: 16,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(if palette.dark { 110 } else { 50 }),
+                };
+                ui.painter().add(shadow.as_shape(pane, cr));
+                ui.painter().rect(pane, cr, fill, egui::Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
+                // Laid out at its full width from the start and uncovered, so nothing wraps.
+                let left = if minimal { pane.right() - PANE_W } else { pane.left() };
+                let inner = egui::Rect::from_min_max(
+                    egui::pos2(left + 12.0, pane.top() + pad_top),
+                    egui::pos2(left + PANE_W - 12.0, pane.bottom() - 6.0),
+                );
+                let mut child = ui.new_child(egui::UiBuilder::new().id_salt("nav_pane").max_rect(inner));
+                child.set_clip_rect(pane.intersect(ui.clip_rect()));
+                self.nav_pane_contents(&mut child, palette, t, false);
+            })
+            .response
+            .layer_id;
+        ctx.move_to_top(layer);
+        if self.nav_pane_open {
+            let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !pane.contains(p)));
+            // While it opens the menu button's own press must not close it again.
+            let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            if esc || (outside && open_t >= 1.0) {
+                self.nav_pane_open = false;
+            }
+        }
+    }
+
+    /// Whether the current page's title bar search is empty.
+    fn title_search_is_empty(&self, ctx: &egui::Context) -> bool {
+        match self.active_page {
+            NavPage::Log => self.log_filter.is_empty(),
+            NavPage::Circuits => self.circuit_search.is_empty(),
+            NavPage::Relays => self.relay_search.is_empty(),
+            NavPage::NodeSelection => self.filter_search.is_empty(),
+            NavPage::Bookmarks => {
+                ctx.data(|d| d.get_temp::<String>(egui::Id::new("bookmark_search"))).is_none_or(|s| s.is_empty())
+            }
+            _ => self.settings_query.is_empty(),
+        }
     }
 
     /// The title bar's search field for the current page: the log filter, the address
@@ -6679,8 +7052,20 @@ impl TcpApp {
                                 let bar = egui::Rect::from_center_size(egui::pos2(r.left() + 2.0, r.center().y), egui::vec2(3.0, 16.0));
                                 ui.painter().rect_filled(bar, egui::CornerRadius::same(2), palette.accent);
                             }
-                            ui.painter().text(r.left_top() + egui::vec2(12.0, 5.0), egui::Align2::LEFT_TOP, &e.label, egui::FontId::proportional(13.5), palette.text_primary);
-                            ui.painter().text(r.left_bottom() + egui::vec2(12.0, -5.0), egui::Align2::LEFT_BOTTOM, path, egui::FontId::proportional(11.5), palette.text_secondary);
+                            // One line each; what does not fit ends in "…".
+                            let line = |ui: &egui::Ui, text: &str, size: f32, col: egui::Color32| {
+                                egui::WidgetText::from(egui::RichText::new(text).size(size).color(col)).into_galley(
+                                    ui,
+                                    Some(egui::TextWrapMode::Truncate),
+                                    r.width() - 20.0,
+                                    egui::TextStyle::Body,
+                                )
+                            };
+                            let label = line(ui, &e.label, 13.5, palette.text_primary);
+                            ui.painter().galley(r.left_top() + egui::vec2(12.0, 5.0), label, palette.text_primary);
+                            let path = line(ui, &path, 11.5, palette.text_secondary);
+                            let path_pos = r.left_bottom() + egui::vec2(12.0, -5.0 - path.size().y);
+                            ui.painter().galley(path_pos, path, palette.text_secondary);
                             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                 chosen = Some((*e).clone());
                             }
@@ -6713,7 +7098,7 @@ impl TcpApp {
         let cur = crate::widgets::ui_folds(ctx);
         if cur != self.cfg.general.ui_folds {
             self.cfg.general.ui_folds = cur;
-            let _ = self.cfg.save_atomic(&self.profile.settings_file);
+            self.save_settings();
         }
     }
 
@@ -6960,11 +7345,7 @@ impl eframe::App for TcpApp {
         if !is_maximized {
             let screen = ctx.screen_rect();
             if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
-                let m = 5.0_f32;
-                let left = pos.x <= screen.left() + m;
-                let right = pos.x >= screen.right() - m;
-                let top = pos.y <= screen.top() + m;
-                let bottom = pos.y >= screen.bottom() - m;
+                let (left, right, top, bottom) = shell_layout::resize_edges(screen, pos);
                 let dir_opt = match (left, right, top, bottom) {
                     (true, _, true, _) => Some((egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)),
                     (_, true, true, _) => Some((egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)),
@@ -6991,14 +7372,22 @@ impl eframe::App for TcpApp {
         } else {
             crate::theme_win11::rgba(245, 245, 245, 96)
         };
+        use crate::shell_layout::{self, NavMode};
+        let nav_mode = shell_layout::nav_mode(ctx.screen_rect().width());
+        let nav_mode_changed = nav_mode != self.nav_mode;
+        if nav_mode_changed {
+            self.nav_mode = nav_mode;
+            self.nav_pane_open = false;
+        }
+        let minimal = nav_mode == NavMode::Minimal;
         egui::TopBottomPanel::top("app_top_header")
-            .exact_height(44.0)
+            .exact_height(shell_layout::TITLE_H)
             .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(sidebar_tint)
                     .inner_margin(egui::Margin {
-                        left: 16,
+                        left: if minimal { 12 } else { 16 },
                         right: 0,
                         top: 0,
                         bottom: 0,
@@ -7007,23 +7396,6 @@ impl eframe::App for TcpApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.set_height(44.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(220.0, 44.0),
-                        egui::Layout::bottom_up(egui::Align::Min),
-                        |ui| {
-                            ui.add_space(6.0);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(crate::APP_NAME)
-                                        .size(19.0)
-                                        .strong()
-                                        .color(palette.text_primary),
-                                )
-                                .selectable(false),
-                            );
-                        },
-                    );
-                    let total_w = (ui.available_width() - 138.0).max(40.0);
                     let drag = |ui: &mut egui::Ui, w: f32| {
                         let (_r, drag_resp) =
                             ui.allocate_exact_size(egui::vec2(w.max(0.0), 44.0), egui::Sense::click_and_drag());
@@ -7048,10 +7420,83 @@ impl eframe::App for TcpApp {
                         }
                         _ => None,
                     };
-                    match search_hint {
-                        Some(hint) if total_w > 320.0 => {
-                            let sw = (total_w * 0.55).clamp(240.0, 440.0);
-                            let left = (ctx.screen_rect().center().x - sw * 0.5 - ui.cursor().left()).min(total_w - sw).max(0.0);
+                    // Without a navigation column its menu button is here (see nav_pane_overlay).
+                    if minimal && hamburger_button(ui, &palette, true) {
+                        self.nav_pane_open = !self.nav_pane_open;
+                    }
+                    // Window buttons, and the gap before them.
+                    let buttons_w = 138.0 + ui.spacing().item_spacing.x;
+                    let name_w = if minimal { 190.0 } else { 220.0 };
+                    let free = ui.available_width() - buttons_w - name_w - ui.spacing().item_spacing.x;
+                    let fitting_w = shell_layout::search_field_width(free);
+                    let mut field_w = search_hint.and(fitting_w);
+                    // No room: the icon in place of the app's name (on every page, so that it
+                    // does not change with the page) and the search as a button, which
+                    // unfolds the field over the icon.
+                    let narrow = fitting_w.is_none();
+                    let folded = search_hint.is_some() && narrow;
+                    let mut take_focus = false;
+                    if !folded {
+                        self.title_search_open = false;
+                    } else if !self.title_search_is_empty(ctx) {
+                        self.title_search_open = true;
+                    }
+                    let unfolded = folded && self.title_search_open;
+                    let unfold_t = crate::motion::animate_bool_ease_in_out_time(
+                        ctx,
+                        egui::Id::new("title_search_unfold"),
+                        unfolded,
+                        if unfolded { 0.16 } else { 0.0 },
+                    );
+                    if unfolded {
+                        let full = (ui.available_width() - buttons_w).clamp(100.0, 440.0);
+                        field_w = Some(egui::lerp(100.0..=full, unfold_t));
+                    } else {
+                        // The name moves the window too: on a narrow one little else is free.
+                        // The icon's slot is as wide as the buttons beside it.
+                        let slot_w = if narrow { 34.0 } else { name_w };
+                        let (name_rect, grip) =
+                            ui.allocate_exact_size(egui::vec2(slot_w, 44.0), egui::Sense::click_and_drag());
+                        if narrow {
+                            let status = TrayStatusKind::from_state(&self.tor_state, self.health.dormant == Some(true));
+                            paint_app_icon(ui, name_rect.center(), 20.0, status);
+                        } else {
+                            // Its letters are centred on the line the buttons and the search
+                            // field are centred on.
+                            let y = name_rect.center().y;
+                            let ink_off = crate::widgets::ink_center_y(ui, crate::APP_NAME, 19.0, y) - y;
+                            ui.painter().text(
+                                egui::pos2(name_rect.left(), y - ink_off),
+                                egui::Align2::LEFT_CENTER,
+                                crate::APP_NAME,
+                                egui::FontId::proportional(19.0),
+                                palette.text_primary,
+                            );
+                        }
+                        if grip.drag_started_by(egui::PointerButton::Primary) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                        if grip.double_clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                        }
+                    }
+                    if folded && !unfolded && title_search_button(ui, &palette) {
+                        self.title_search_open = true;
+                        ctx.data_mut(|d| d.insert_temp(egui::Id::new("title_search_focus"), true));
+                        ctx.request_repaint();
+                    }
+                    if unfolded {
+                        take_focus = ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("title_search_focus"))).is_some();
+                    }
+                    let total_w = (ui.available_width() - buttons_w).max(0.0);
+                    match search_hint.zip(field_w) {
+                        Some((hint, sw)) => {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let left = if unfolded {
+                                0.0
+                            } else {
+                                (ctx.screen_rect().center().x - sw * 0.5 - ui.cursor().left()).min(total_w - sw).max(0.0)
+                            };
                             drag(ui, left);
                             let slot = ui.allocate_ui_with_layout(
                                 egui::vec2(sw, 44.0),
@@ -7059,6 +7504,11 @@ impl eframe::App for TcpApp {
                                 |ui| self.title_search_field(ui, &palette, hint, sw),
                             );
                             drag(ui, total_w - left - sw);
+                            if take_focus {
+                                slot.inner.request_focus();
+                            } else if unfolded && !slot.inner.has_focus() && self.title_search_is_empty(ctx) {
+                                self.title_search_open = false;
+                            }
                             if matches!(self.active_page, NavPage::General | NavPage::Network | NavPage::Bridges) {
                                 // The results are exactly as wide as the field and start below
                                 // its box (5 px under the text area).
@@ -7070,7 +7520,7 @@ impl eframe::App for TcpApp {
                                 self.settings_search_results(ctx, &palette, field, has_focus);
                             }
                         }
-                        _ => drag(ui, total_w),
+                        None => drag(ui, total_w),
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
@@ -7148,165 +7598,44 @@ impl eframe::App for TcpApp {
                 });
             });
 
-        // Unified Left Navigation Rail (CBX Shell-inspired collapsible Win11 Sidebar).
-        // Switch rail width directly in a single step so the right edge of the main content
-        // stays locked to the window border with zero overshoot or wrapped-text flicker.
-        let collapsed = self.sidebar_collapsed;
-        let rail_w = if collapsed { 60.0 } else { 220.0 };
-
-        egui::SidePanel::left("win11_nav_rail")
-            .resizable(false)
-            .exact_width(rail_w)
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::NONE
-                    .fill(sidebar_tint)
-                    .inner_margin(egui::Margin::symmetric(if collapsed { 6 } else { 12 }, 6)),
-            )
-            .show(ctx, |ui| {
-                // Hamburger collapse toggle + version & status indicator row (CBX Shell style)
-                let (dot_col, st_txt) = match self.tor_state {
-                    TorProcessState::Stopped => (palette.text_secondary, crate::i18n::tr("app.update.ready")),
-                    TorProcessState::Starting | TorProcessState::Bootstrapping { .. } => {
-                        (palette.status_warn, crate::i18n::tr("app.update.connecting"))
-                    }
-                    // Connected and downloading the relay data: say so (accent colour).
-                    TorProcessState::Running if self.onionoo_batch_running => {
-                        (palette.accent, crate::i18n::tr("app.update.syncing"))
-                    }
-                    TorProcessState::Running if self.health.dormant == Some(true) => {
-                        (crate::theme_win11::dormant_color(palette.dark), crate::i18n::tr("app.update.dormant"))
-                    }
-                    TorProcessState::Running => (palette.status_ok, crate::i18n::tr("app.update.connected")),
-                    TorProcessState::Error(_) => (palette.status_err, crate::i18n::tr("app.update.error")),
-                };
-                let ver_txt = self
-                    .version_check
-                    .current_version
-                    .map(|v| format!("{v}"))
-                    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-                ui.horizontal(|ui| {
-                    if collapsed {
-                        // Center the button over the centered rail icons below.
-                        ui.add_space(((ui.available_width() - 34.0) * 0.5).max(0.0));
-                    }
-                    let (ham_rect, ham_resp) =
-                        ui.allocate_exact_size(egui::vec2(34.0, 30.0), egui::Sense::click());
-                    let ham_hov = crate::motion::animate_bool_ease_in_out(ui.ctx(), ham_resp.id.with("h"), ham_resp.hovered());
-                    if ui.is_rect_visible(ham_rect) {
-                        let bg = if ham_hov > 0.01 {
-                            crate::theme_win11::rgba(
-                                palette.bg_control_hover.r(),
-                                palette.bg_control_hover.g(),
-                                palette.bg_control_hover.b(),
-                                (200.0 * ham_hov) as u8,
-                            )
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        };
-                        ui.painter().rect_filled(ham_rect, egui::CornerRadius::same(6), bg);
-                        let st = egui::Stroke::new(1.6_f32, palette.text_primary);
-                        let cx = ham_rect.center().x;
-                        let cy = ham_rect.center().y;
-                        for dy in [-4.5_f32, 0.0, 4.5] {
-                            ui.painter().line_segment(
-                                [egui::pos2(cx - 7.0, cy + dy), egui::pos2(cx + 7.0, cy + dy)],
-                                st,
-                            );
-                        }
-                    }
-                    if ham_resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(if collapsed { crate::i18n::tr("app.update.expand_menu") } else { crate::i18n::tr("app.update.collapse_menu") })
-                        .clicked()
-                    {
-                        self.sidebar_collapsed = !self.sidebar_collapsed;
-                    }
-
-                    if !collapsed {
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(format!("{ver_txt} •"))
-                                .size(12.0)
-                                .color(palette.text_secondary),
-                        );
-                        // Fixed rail width: a longer status must never widen the rail,
-                        // so the text is cut to the space left (full text on hover).
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(format!("● {st_txt}")).size(12.0).color(dot_col),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(st_txt);
+        // Navigation pane, after Windows 11: its own column on a wide window (220, or 60
+        // when collapsed), icons only on a narrower one, and no column on a narrow one. On
+        // the last two the menu button opens the full pane over the content, uncovered by an
+        // animation. The column's own width is switched in a single step.
+        let pane_t = crate::motion::animate_bool_ease_in_out_time(
+            ctx,
+            egui::Id::new("nav_pane_open_t"),
+            self.nav_pane_open,
+            if nav_mode_changed { 0.0 } else { 0.16 },
+        );
+        let collapsed = nav_mode == NavMode::Compact || self.sidebar_collapsed;
+        let rail_w = if minimal {
+            0.0
+        } else if collapsed {
+            shell_layout::RAIL_W
+        } else {
+            shell_layout::PANE_W
+        };
+        if !minimal {
+            egui::SidePanel::left("win11_nav_rail")
+                .resizable(false)
+                .exact_width(rail_w)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(sidebar_tint)
+                        .inner_margin(egui::Margin::symmetric(if collapsed { 6 } else { 12 }, 6)),
+                )
+                .show(ctx, |ui| {
+                    // The open pane covers the icons.
+                    if pane_t <= 0.0 {
+                        self.nav_pane_contents(ui, &palette, &t, collapsed);
                     }
                 });
-                if collapsed {
-                    // Collapsed rail: status dot centered under the button, details on hover.
-                    let (dot_rect, dot_resp) =
-                        ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dot_rect.center(), 4.0, dot_col);
-                    dot_resp.on_hover_text(format!("{ver_txt} · {st_txt}"));
-                }
-                ui.add_space(6.0);
-
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let mut active_rect: Option<egui::Rect> = None;
-                    let mut rail = |ui: &mut egui::Ui, page: NavPage, icon: &str, label: &str| {
-                        let is_sel = self.active_page == page;
-                        let resp = nav_rail_item(ui, &palette, is_sel, icon, label, collapsed);
-                        if resp.clicked() {
-                            self.active_page = page;
-                            // The side menu opens a section at its first level.
-                            self.settings_sub = None;
-                            active_rect = Some(resp.rect);
-                        } else if is_sel && active_rect.is_none() {
-                            active_rect = Some(resp.rect);
-                        }
-                    };
-
-                    if !collapsed {
-                        ui.label(egui::RichText::new(t.nav_monitor).size(11.5).color(palette.text_secondary));
-                        ui.add_space(3.0);
-                    }
-                    rail(ui, NavPage::Status, "📊", t.status);
-                    rail(ui, NavPage::Log, "📜", t.log);
-                    rail(ui, NavPage::Circuits, crate::widgets::NAV_ICON_CIRCUITS, t.circuits);
-                    rail(ui, NavPage::HiddenServices, "🧅", t.hidden_services);
-                    rail(ui, NavPage::Bookmarks, "🔖", crate::i18n::tr("bookmarks.nav"));
-
-                    ui.add_space(8.0);
-                    if !collapsed {
-                        ui.label(egui::RichText::new(t.nav_settings).size(11.5).color(palette.text_secondary));
-                        ui.add_space(3.0);
-                    }
-                    rail(ui, NavPage::General, "⚙", t.general);
-                    rail(ui, NavPage::Network, "🛡", t.network);
-                    rail(ui, NavPage::Bridges, "🌉", crate::i18n::tr("app.update.bridges"));
-                    rail(ui, NavPage::NodeSelection, "🧭", crate::i18n::tr("strategy.nav"));
-                    if self.cfg.strategy.advanced_mode {
-                        rail(ui, NavPage::Relays, "🌐", t.relays);
-                    }
-                    rail(ui, NavPage::Lists, "🔑", t.lists);
-
-                    ui.add_space(8.0);
-                    if !collapsed {
-                        ui.label(egui::RichText::new(t.nav_info).size(11.5).color(palette.text_secondary));
-                        ui.add_space(3.0);
-                    }
-                    rail(ui, NavPage::AboutSbom, "📦", t.about_sbom);
-
-                    if let Some(rect) = active_rect {
-                        crate::widgets::draw_nav_rail_pill(
-                            ui,
-                            &palette,
-                            egui::Id::new(("nav_page", self.active_page as usize)),
-                            rect,
-                        );
-                    }
-                });
-
-            });
+        }
+        if pane_t > 0.0 {
+            self.nav_pane_overlay(ctx, &palette, &t, pane_t);
+        }
 
         // Main Content Area with Win11 rounded top-left transition arc & deeper non-card background
         let content_bg = if palette.dark {
@@ -7379,14 +7708,17 @@ impl eframe::App for TcpApp {
                         sw: 0,
                         se: 0,
                     })
-                    .inner_margin(egui::Margin::same(18))
+                    // The scroll bar is in the right-hand margin, so the cards have the
+                    // same room on both sides.
+                    .inner_margin(egui::Margin {
+                        right: shell_layout::SCROLL_EDGE as i8,
+                        ..egui::Margin::same(shell_layout::CONTENT_PAD as i8)
+                    })
                     .show(ui, |ui| {
-                        let scroll_reserve = ui.spacing().scroll.bar_width
-                            + ui.spacing().scroll.bar_inner_margin
-                            + ui.spacing().scroll.bar_outer_margin
-                            + 2.0;
                         let avail_w = ui.available_width();
-                        let page_w = (avail_w - scroll_reserve).max(240.0);
+                        let page_w = shell_layout::page_width(
+                            avail_w + shell_layout::CONTENT_PAD + shell_layout::SCROLL_EDGE,
+                        );
                         crate::widgets::set_page_content_width(ctx, page_w);
                         ui.set_min_size(ui.available_size());
                         // Pinned above the scroll area: the settings breadcrumb, and the way
@@ -7508,6 +7840,11 @@ impl eframe::App for TcpApp {
         }
         crate::widgets::paint_press_feedback(ctx, palette.dark);
         crate::widgets::paint_acrylic_grain(ctx);
+        crate::display_reset::note(crate::display_reset::Running {
+            since: self.opened_at,
+            tor: self.tor_proc.is_some(),
+            hidden: self.hidden_to_tray() || ctx.input(|i| i.viewport().minimized == Some(true)),
+        });
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -7536,8 +7873,8 @@ impl WindowGeometry {
     const FILE: &'static str = "window.txt";
 
     fn sane(&self) -> bool {
-        (880.0..=16_000.0).contains(&self.w)
-            && (560.0..=16_000.0).contains(&self.h)
+        (crate::shell_layout::MIN_WINDOW[0]..=16_000.0).contains(&self.w)
+            && (crate::shell_layout::MIN_WINDOW[1]..=16_000.0).contains(&self.h)
             && (-16_000.0..=16_000.0).contains(&self.x)
             && (-16_000.0..=16_000.0).contains(&self.y)
     }
@@ -7595,6 +7932,9 @@ impl TcpApp {
     /// Shows `save_banner` as a toast at the top of the content area for a few seconds,
     /// then clears it.
     fn show_status_toast(&mut self, ctx: &egui::Context, palette: &FluentPalette, rail_w: f32) {
+        if let Some(e) = ctx.data_mut(|d| d.remove_temp::<String>(crate::views::settings::save_error_id())) {
+            self.report_save_error(&e);
+        }
         const SHOW_SECS: f64 = 4.0;
         const FADE_SECS: f64 = 0.35;
         let now = ctx.input(|i| i.time);
@@ -7923,7 +8263,7 @@ impl TcpApp {
                                 self.traffic.circ_cell_written = 0;
                                 self.traffic.circ_delivered_read = 0;
                                 self.traffic.circ_delivered_written = 0;
-                                let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                                self.save_settings();
                             }
                             if on_check_update {
                                 let via_tor = self.tor_state == TorProcessState::Running
@@ -7958,11 +8298,11 @@ impl TcpApp {
                                 },
                             );
                             if self.cfg.general.log_auto_clear_on_start != prev_auto_clear {
-                                let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                                self.save_settings();
                             }
                             if on_clear {
                                 self.logs.clear();
-                                let _ = std::fs::remove_file(Self::panel_log_path(&self.profile.profile_dir));
+                                let _ = std::fs::remove_file(log_file_path_for_mode(&self.profile.profile_dir, self.cfg.general.log_split_mode));
                             }
                         }
                         NavPage::Circuits => {
@@ -8072,7 +8412,7 @@ impl TcpApp {
                                 self.spawn_scan_fps(fps, do_alive, do_ping);
                             }
                             if on_lists_changed {
-                                let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                                self.save_settings();
                             }
                             if let Some(cid) = close_id {
                                 if let Some(tx) = &self.ctrl_cmd_tx {
@@ -8167,13 +8507,13 @@ impl TcpApp {
                                 self.spawn_scan_fps(fps, do_alive, do_ping);
                             }
                             if on_lists_changed {
-                                let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                                self.save_settings();
                             }
                             if on_recompute_safe_groups {
                                 self.recompute_safe_relay_groups(false);
                             }
                             if on_save_settings {
-                                let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                                self.save_settings();
                             }
                             if on_recomputed_banner {
                                 self.announce_recomputed();
@@ -8187,6 +8527,15 @@ impl TcpApp {
                         | NavPage::HiddenServices
                         | NavPage::Lists
                         | NavPage::Bridges => {
+                            if self.active_page == NavPage::Lists {
+                                self.sync_fallback_dates();
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(
+                                        egui::Id::new(crate::views::settings::FALLBACK_ADDED_ID),
+                                        self.bridge_cache.fallback_added.clone(),
+                                    )
+                                });
+                            }
                             if self.active_page == NavPage::Bridges {
                                 ui.ctx().data_mut(|d| {
                                     d.insert_temp(
@@ -8260,6 +8609,7 @@ impl TcpApp {
                                     hs_prom_error: self.hs_prom_error.as_deref(),
                                     bridges_text: &mut self.bridges_text,
                                     moat: &mut self.moat_view,
+                                    fallback: &self.fallback_view,
                                     builtin_cache: &self.builtin_cache,
                                     onion_draft: &mut self.onion_draft,
                                     upnp_status: &mut self.upnp_status,
@@ -8365,11 +8715,11 @@ impl TcpApp {
                                     }
                                     SettingsAction::OnionooFullDays(d) => {
                                         self.cfg.general.onionoo_full_days = d;
-                                        let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                                        self.save_settings();
                                     }
                                     SettingsAction::OnionooUptimeAuto(on) => {
                                         self.cfg.general.onionoo_uptime_auto = on;
-                                        let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                                        self.save_settings();
                                     }
                                     SettingsAction::AppUpdateCheck => self.start_app_update(ui.ctx(), false, false),
                                     SettingsAction::AppUpdateInstall => self.start_app_update(ui.ctx(), true, false),
@@ -8377,7 +8727,7 @@ impl TcpApp {
                                     SettingsAction::OnionooAuto(auto, hours) => {
                                         self.cfg.general.onionoo_auto_update = auto;
                                         self.cfg.general.onionoo_update_hours = hours;
-                                        let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                                        self.save_settings();
                                     }
                                     SettingsAction::GenerateFamilyKey => {
                                         self.generate_family_key();
@@ -8391,10 +8741,10 @@ impl TcpApp {
                                     }
                                     SettingsAction::ResetDismissedRecommendations => {
                                         self.cfg.lists.reset_dismissed_recommendations();
-                                        let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                                        self.save_settings();
                                     }
                                     SettingsAction::ReloadBridgesFile => {
-                                        let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                                        self.save_settings();
                                         self.reload_bridges_file_now();
                                     }
                                     SettingsAction::ApplyBackup(backup, items, mode) => {
@@ -8410,24 +8760,32 @@ impl TcpApp {
                                         }
                                         self.save_and_apply_config();
                                         self.reload_restored(ui.ctx(), &items);
-                                        let (msg, ok) = if failed.is_empty() {
+                                        let (mut msg, mut ok) = if failed.is_empty() {
                                             (crate::i18n::tr("backup.restored").to_string(), true)
                                         } else {
                                             (crate::trf!("backup.restore_failed", e = failed.join("; ")), false)
                                         };
+                                        if let Some(note) = self.book_copies_note() {
+                                            msg = format!("{msg} {note}");
+                                            ok = false;
+                                        }
                                         self.push_log(msg.clone());
                                         crate::views::settings::set_backup_status(ui.ctx(), msg, ok);
                                     }
                                     SettingsAction::OnionAuthChanged => {
-                                        let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                                        self.save_settings();
                                         self.sync_onion_auth();
                                     }
                                     SettingsAction::MoatUpdateBuiltin => {
-                                        let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                                        self.save_settings();
                                         self.start_moat_job(ui.ctx(), crate::views::settings::MoatJobKind::Builtin, false);
                                     }
+                                    SettingsAction::FallbackUpdate => {
+                                        self.save_settings();
+                                        self.start_fallback_update(ui.ctx());
+                                    }
                                     SettingsAction::MoatRequestSettings => {
-                                        let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                                        self.save_settings();
                                         self.start_moat_job(ui.ctx(), crate::views::settings::MoatJobKind::Settings, false);
                                     }
                                     SettingsAction::MoatFetchMap => {
@@ -8435,7 +8793,7 @@ impl TcpApp {
                                     }
                                     SettingsAction::ClearBridgeCache => {
                                         self.bridge_cache.clear();
-                                        let _ = self.bridge_cache.save_atomic(&self.bridge_cache_path());
+                                        self.save_bridge_cache();
                                         self.push_log(crate::i18n::tr("app.page_contents.tcp_bridge_spare_queue_cleared").to_string());
                                     }
                                     SettingsAction::SaveBridgeQueue(lines) => {
@@ -8443,7 +8801,7 @@ impl TcpApp {
                                             lines,
                                             self.cfg.network.bridge_queue_size.max(1) as usize,
                                         );
-                                        let _ = self.bridge_cache.save_atomic(&self.bridge_cache_path());
+                                        self.save_bridge_cache();
                                         let summary = crate::trf!(
                                             "settings.bridges_card.queue_summary",
                                             count = self.bridge_cache.len(),
@@ -8492,7 +8850,7 @@ impl TcpApp {
                                     SettingsAction::ListsChanged => {
                                         self.recompute_safe_relay_groups(false);
                                         self.diagnostics.note_strategy_changed(&self.circuits);
-                                        let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                                        self.save_settings();
                                     }
                                 }
                             }
@@ -8529,7 +8887,7 @@ impl TcpApp {
                             self.routers = routers;
                             match act {
                                 Some(crate::views::strategy::StrategyAction::Save) => {
-                                    let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                                    self.save_settings();
                                 }
                                 Some(crate::views::strategy::StrategyAction::Apply) => {
                                     self.request_strategy_apply(ui.ctx());
@@ -8606,7 +8964,7 @@ impl TcpApp {
                                 Some(SettingsAction::AppUpdateInstall) => self.start_app_update(ui.ctx(), true, false),
                                 Some(SettingsAction::AppUpdateRestart) => self.restart_for_update(ui.ctx()),
                                 Some(SettingsAction::SaveConfig) => {
-                                    let _ = self.cfg.save_atomic(&self.profile.settings_file);
+                                    self.save_settings();
                                 }
                                 _ => {}
                             }
@@ -9308,8 +9666,7 @@ fn build_tray(
     active_cc: Option<&str>,
 ) -> Option<TrayIcon> {
     let menu = build_tray_menu(&TrayExitInfo::default(), None, qualities, favorites, active_cc, true, query_system_theme().dark_mode);
-    let rgba = render_status_icon_rgba(TrayStatusKind::Disconnected, 32);
-    let icon = Icon::from_rgba(rgba, 32, 32).ok();
+    let icon = tray_status_icon(TrayStatusKind::Disconnected, crate::platform::window::tray_icon_size());
 
     icon.and_then(|ic| {
         TrayIconBuilder::new()
@@ -9475,6 +9832,49 @@ fn geoip_candidates(exe_dir: &Path, tor_dir: &Path, name: &str) -> Vec<PathBuf> 
     c
 }
 
+#[cfg(all(test, windows))]
+mod tray_menu_resource_tests {
+    use super::*;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetGuiResources(process: isize, flags: u32) -> u32;
+    }
+
+    /// GDI objects (bitmaps, fonts, brushes) held by this process.
+    fn gdi_objects() -> u32 {
+        // SAFETY: only reads a counter; -1 is the current process, 0 = GDI objects.
+        unsafe { GetGuiResources(-1, 0) }
+    }
+
+    /// The menu is rebuilt at least once a minute while connected, and a process may
+    /// hold 10,000 GDI objects; past that the menu is an empty white box.
+    #[test]
+    fn rebuilding_the_menu_does_not_pile_up_gdi_objects() {
+        let qualities: Vec<ExitCountryQuality> = ["de", "nl", "fr", "ch", "se", "us", "gb", "fi", "no", "at"]
+            .iter()
+            .map(|cc| ExitCountryQuality {
+                country_code: cc.to_string(),
+                exit_count: 20,
+                fast_stable_count: 10,
+                conflux_count: 5,
+                total_bw_kb: 1000,
+                avg_bw_kb: 50,
+                score: 1.0,
+                signal_bars: 3,
+            })
+            .collect();
+        let build = || drop(build_tray_menu(&TrayExitInfo::default(), None, &qualities, &[], None, true, true));
+        build();
+        let before = gdi_objects();
+        for _ in 0..100 {
+            build();
+        }
+        let after = gdi_objects();
+        assert!(after < before + 200, "{before} -> {after}");
+    }
+}
+
 #[cfg(test)]
 mod geoip_path_tests {
     use super::geoip_candidates;
@@ -9533,5 +9933,32 @@ mod assist_trigger_tests {
         w.update(15, t0 + Duration::from_secs(23));
         w.update(30, t0 + Duration::from_secs(26));
         assert!(!w.needs_assist(LIMIT, t0 + Duration::from_secs(600)));
+    }
+}
+
+#[cfg(test)]
+mod status_icon_tests {
+    use super::{ico_rgba, status_icon, TrayStatusKind};
+
+    #[test]
+    fn every_state_has_its_own_readable_icon_for_every_scale() {
+        use TrayStatusKind::*;
+        // Wanted and used size: small, big and title bar icon at 100, 125, 150, 175 and 200%.
+        let sizes = [
+            (16, 16), (20, 20), (24, 24), (28, 24), (32, 32), // SM_CXSMICON
+            (40, 32), (48, 48), (56, 48), (64, 48), // SM_CXICON
+            (25, 24), (30, 32), (35, 32), // 20 points in the title bar
+        ];
+        for (want, used) in sizes {
+            let mut seen: Vec<Vec<u8>> = Vec::new();
+            for status in [Disconnected, Connecting, Connected, Dormant, Error] {
+                let image = status_icon(status, want).expect("an image");
+                assert_eq!(image.0, used, "{status:?} for {want} px");
+                let rgba = ico_rgba(image).expect("readable");
+                assert_eq!(rgba.len(), (used * used * 4) as usize);
+                assert!(!seen.contains(&rgba), "{status:?} looks like another state");
+                seen.push(rgba);
+            }
+        }
     }
 }

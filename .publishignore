@@ -1,0 +1,6 @@
+# Paths kept local and excluded from the public release commit (docs/ds-commands.zh-TW.md).
+tasks/
+CLAUDE.md
+.claude/
+docs/design/
+prototype/

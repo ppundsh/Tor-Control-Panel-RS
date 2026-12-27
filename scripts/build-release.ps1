@@ -1,9 +1,8 @@
-# Builds the release program and puts the files of a GitHub release into dist\:
-#   TorControlPanel-RS-<version>-x64.exe          the program (what the updater downloads)
-#   TorControlPanel-RS-<version>-x64.exe.sha256   checksum for people checking by hand
-#   TorControlPanel-RS-<version>-x64.zip          portable package (program, README, LICENSE)
-# Releases are signed afterwards by release-manifest.ps1 (minisign .sig + latest.json, see
-# docs/updates.zh-TW.md); the updater checks that signature, not the .sha256 file.
+# Builds the release program and puts the files of a GitHub release into dist\, under the
+# fixed names that release-manifest.ps1 (dev-standards) renames:
+#   setup.exe       the program itself, which the updater downloads (there is no installer)
+#   portable.zip    the program, README, LICENSE and the clean-up script
+#   sbom.cdx.json   what the program contains (CycloneDX)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
@@ -34,26 +33,25 @@ $exe = Join-Path $targetDir 'release\TorControlPanel-RS.exe'
 if (-not (Test-Path -LiteralPath $exe)) { throw "missing $exe" }
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
-$name = "TorControlPanel-RS-$version-x64"
-$out = Join-Path $dist "$name.exe"
+$out = Join-Path $dist 'setup.exe'
 Copy-Item -LiteralPath $exe -Destination $out -Force
-$hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $out).Hash.ToLowerInvariant()
-Set-Content -LiteralPath "$out.sha256" -Value "$hash  $name.exe" -Encoding ascii
+
+# The package list built into the program. It is a windowed program: wait for its end.
+$sbom = Join-Path $dist 'sbom.cdx.json'
+$p = Start-Process -FilePath $out -ArgumentList '--write-sbom', "`"$sbom`"" -Wait -PassThru
+if ($p.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $sbom)) { throw "writing $sbom failed (exit $($p.ExitCode))" }
 
 # Portable package: the program under its normal name, plus README, LICENSE and the
 # clean-up script (uninstall.cmd / uninstall.ps1).
-$stage = Join-Path $dist $name
-if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+$stage = Join-Path $targetDir "portable-$version-$PID"
 New-Item -ItemType Directory -Path $stage | Out-Null
 Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'TorControlPanel-RS.exe')
-foreach ($f in 'README.md', 'README.en.md', 'LICENSE') { Copy-Item -LiteralPath $f -Destination $stage }
+foreach ($f in 'README.md', 'README.zh-TW.md', 'LICENSE') { Copy-Item -LiteralPath $f -Destination $stage }
 foreach ($f in 'scripts\uninstall.ps1', 'scripts\uninstall.cmd') { Copy-Item -LiteralPath $f -Destination $stage }
-$zip = Join-Path $dist "$name.zip"
-if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
-Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
-Remove-Item -LiteralPath $stage -Recurse -Force
+$zip = Join-Path $dist 'portable.zip'
+Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
 
 $mb = [math]::Round((Get-Item $out).Length / 1MB, 1)
 Write-Host "==> $out ($mb MB)" -ForegroundColor Green
-Write-Host "==> $out.sha256" -ForegroundColor Green
 Write-Host "==> $zip" -ForegroundColor Green
+Write-Host "==> $sbom" -ForegroundColor Green

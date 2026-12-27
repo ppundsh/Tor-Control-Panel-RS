@@ -1,3 +1,15 @@
+# --- dev-standards ---
+.env
+.env.*
+!.env.example
+private/
+dist/
+checks.log
+.ds-runner/
+commit_message.txt
+*.key
+*.pem
+
 # Build output
 /target/
 /dist/

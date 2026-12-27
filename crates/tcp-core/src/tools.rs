@@ -8,7 +8,7 @@ use rand::seq::SliceRandom;
 use rand::Rng;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -86,7 +86,6 @@ pub fn generate_random_password(len: usize) -> String {
 pub fn log_file_path_for_mode(logs_dir: &Path, mode: LogSplitMode) -> PathBuf {
     let now = crate::clock::now_local();
     let name = match mode {
-        LogSplitMode::None => "tor-control-panel.log".to_string(),
         LogSplitMode::Monthly => format!("tor-control-panel-{:04}-{:02}.log", now.year(), u8::from(now.month())),
         LogSplitMode::Weekly => {
             let (year, week, _) = now.to_iso_week_date();
@@ -99,12 +98,38 @@ pub fn log_file_path_for_mode(logs_dir: &Path, mode: LogSplitMode) -> PathBuf {
     logs_dir.join(name)
 }
 
+/// Most of a log file that is read back at start.
+const LOG_TAIL_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Appends a single log line to the active rotated log file.
 pub fn append_log_line(logs_dir: &Path, mode: LogSplitMode, line: &str) -> std::io::Result<()> {
     fs::create_dir_all(logs_dir)?;
     let path = log_file_path_for_mode(logs_dir, mode);
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(file, "{line}")
+}
+
+/// The last `max_lines` lines of a log file (none when it does not exist). Only the end
+/// of a large file is read.
+pub fn read_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut f = fs::File::open(path)?;
+        let skip = f.metadata()?.len().saturating_sub(LOG_TAIL_BYTES);
+        f.seek(SeekFrom::Start(skip))?;
+        let mut buf = Vec::new();
+        f.take(LOG_TAIL_BYTES).read_to_end(&mut buf)?;
+        if skip > 0 {
+            // The first line is probably cut.
+            let end = buf.iter().position(|b| *b == b'\n').map_or(buf.len(), |i| i + 1);
+            buf.drain(..end);
+        }
+        Ok(buf)
+    };
+    let buf = read().unwrap_or_default();
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = text.lines().rev().filter(|l| !l.is_empty()).take(max_lines).map(str::to_string).collect();
+    lines.reverse();
+    lines
 }
 
 /// Deletes rotated `.log` files in `logs_dir` according to `auto_delete_hours`:
@@ -1010,7 +1035,8 @@ pub fn run_server_self_check(
     let dir_targets: &[(&str, [u8; 4], u16)] = &[
         ("moria1 DirAuth", [128, 31, 0, 39], 9101),
         ("dannenberg DirAuth", [193, 23, 244, 244], 443),
-        ("FallbackDir", [5, 182, 86, 212], 443),
+        // From the official list of fallback directories.
+        ("FallbackDir", [23, 129, 64, 169], 443),
     ];
     let mut ok_count = 0usize;
     let mut best_ms = u128::MAX;
@@ -1324,6 +1350,41 @@ pub fn file_sha256_hex(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_files_always_rotate() {
+        assert_eq!(AppConfig::default().general.log_auto_delete_hours, 730, "old files are kept for a month");
+        // An unknown value in the settings file must not reject the whole file.
+        for text in ["", "[general]\nlog_split_mode = \"None\"\n", "[general]\nlog_split_mode = \"x\"\n"] {
+            let cfg: AppConfig = toml::from_str(text).unwrap();
+            assert_eq!(cfg.general.log_split_mode, LogSplitMode::Daily, "{text}");
+        }
+        for mode in [LogSplitMode::Monthly, LogSplitMode::Weekly, LogSplitMode::Daily] {
+            let mut cfg = AppConfig::default();
+            cfg.general.log_split_mode = mode;
+            let back: AppConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(back.general.log_split_mode, mode);
+        }
+    }
+
+    #[test]
+    fn only_the_end_of_a_log_file_is_read() {
+        let dir = std::env::temp_dir().join(format!("tcp_logtail_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.log");
+        let _ = fs::remove_file(&p);
+        assert!(read_log_tail(&p, 10).is_empty(), "missing file");
+        fs::write(&p, "一\n\n二\r\n三").unwrap();
+        assert_eq!(read_log_tail(&p, 10), ["一", "二", "三"]);
+        assert_eq!(read_log_tail(&p, 2), ["二", "三"]);
+        assert!(read_log_tail(&p, 0).is_empty());
+        // Larger than the part that is read, starting inside a character; invalid bytes.
+        let mut big = "字".repeat(LOG_TAIL_BYTES as usize / 3 + 10).into_bytes();
+        big.extend_from_slice(b"\nlast \xff\n");
+        fs::write(&p, big).unwrap();
+        assert_eq!(read_log_tail(&p, 10), ["last \u{fffd}"], "a cut line is left out");
+        fs::remove_dir_all(&dir).unwrap();
+    }
     use std::net::{IpAddr, Ipv4Addr};
 
     #[test]

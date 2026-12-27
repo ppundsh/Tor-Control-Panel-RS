@@ -658,7 +658,7 @@ fn apply_book(book: &BookPart, mode: Mode, cfg: &mut AppConfig, profile_dir: &Pa
         cfg.bookmarks.clear();
         cfg.icon_key = Zeroizing::new(String::new());
         // Copies of `secrets.dat` kept earlier must not hold the replaced book in the clear.
-        crate::secrets::strip_address_book_copies(&settings_file);
+        cfg.book_copies_left = crate::secrets::strip_address_book_copies(&settings_file);
         return Ok(());
     }
     let list = book.bookmarks.as_ref().ok_or_else(|| "damaged bookmarks".to_string())?;
@@ -706,7 +706,7 @@ fn clean_templates(store: &FilterTemplateStore) -> FilterTemplateStore {
             .filter(|x| !x.is_empty())
             .collect()
     };
-    let templates = store
+    let templates: Vec<_> = store
         .templates
         .iter()
         .take(MAX_TEMPLATES)
@@ -721,7 +721,7 @@ fn clean_templates(store: &FilterTemplateStore) -> FilterTemplateStore {
             })
         })
         .collect();
-    FilterTemplateStore { templates }
+    FilterTemplateStore::from(templates)
 }
 
 fn apply_one(p: &Payload, item: &Item, mode: Mode, cfg: &mut AppConfig, profile_dir: &Path) -> Result<(), String> {
@@ -747,7 +747,7 @@ fn apply_one(p: &Payload, item: &Item, mode: Mode, cfg: &mut AppConfig, profile_
             *cfg = new;
         }
         Item::FilterTemplates => {
-            let store = clean_templates(p.filter_templates.as_ref().ok_or_else(missing)?);
+            let mut store = clean_templates(p.filter_templates.as_ref().ok_or_else(missing)?);
             store.save_atomic(&profile_dir.join(FILTER_TEMPLATES_FILE)).map_err(|e| e.to_string())?;
         }
         Item::Bridges => {
@@ -779,8 +779,12 @@ fn apply_one(p: &Payload, item: &Item, mode: Mode, cfg: &mut AppConfig, profile_
         Item::ClientAuth => {
             let list = p.client_auth.as_ref().ok_or_else(missing)?;
             let mut keys: Vec<OnionAuthKey> = Vec::new();
+            let mut invalid = 0;
             for k in list {
-                let Ok(mut key) = crate::onion_auth::parse_onion_auth(&k.onion_id, &k.key) else { continue };
+                let Ok(mut key) = crate::onion_auth::parse_onion_auth(&k.onion_id, &k.key) else {
+                    invalid += 1;
+                    continue;
+                };
                 key.nickname = crate::sanitize::strip_dangerous_chars(&k.nickname).chars().take(64).collect();
                 if !keys.iter().any(|m| m.onion_id == key.onion_id) {
                     keys.push(key);
@@ -795,6 +799,10 @@ fn apply_one(p: &Payload, item: &Item, mode: Mode, cfg: &mut AppConfig, profile_
                         }
                     }
                 }
+            }
+            // The valid keys are in place; the others are reported.
+            if invalid > 0 {
+                return Err(format!("{invalid} of {} keys are not valid", list.len()));
             }
         }
         Item::OnionService(name) => {
@@ -812,7 +820,7 @@ fn apply_one(p: &Payload, item: &Item, mode: Mode, cfg: &mut AppConfig, profile_
         }
         Item::AddressBook => apply_book(p.address_book.as_ref().ok_or_else(missing)?, mode, cfg, profile_dir)?,
         Item::BridgeQueue => {
-            let q = p.bridge_queue.clone().ok_or_else(missing)?.cleaned();
+            let mut q = p.bridge_queue.clone().ok_or_else(missing)?.cleaned();
             q.save_atomic(&profile_dir.join(BRIDGE_CACHE_FILE)).map_err(|e| e.to_string())?;
         }
         Item::BuiltinBridges => {
