@@ -1259,20 +1259,17 @@ fn render_inspected_relay_card(
                                 }
                                 if let Some(ref plat) = intel.platform {
                                     ui.label(crate::i18n::tr("monitor.inspected_relay_card.platform"));
-                                    ui.add(egui::Label::new(plat).truncate())
-                                        .on_hover_text(plat);
+                                    ui.add(egui::Label::new(plat).truncate());
                                     ui.end_row();
                                 }
                                 if let Some(ref contact) = intel.contact {
                                     ui.label(crate::i18n::tr("monitor.inspected_relay_card.contact"));
-                                    ui.add(egui::Label::new(contact).truncate())
-                                        .on_hover_text(contact);
+                                    ui.add(egui::Label::new(contact).truncate());
                                     ui.end_row();
                                 }
                                 if let Some(ref pol) = intel.exit_policy_summary {
                                     ui.label(crate::i18n::tr("monitor.inspected_relay_card.exit_policy_summary"));
-                                    ui.add(egui::Label::new(pol).truncate())
-                                        .on_hover_text(pol);
+                                    ui.add(egui::Label::new(pol).truncate());
                                     ui.end_row();
                                 }
                                 if !intel.uptime_1_month.is_empty() {
@@ -5080,8 +5077,7 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
                                 |ui| {
                                     ui.add(
                                         egui::Label::new(RichText::new(host).size(12.0)).truncate(),
-                                    )
-                                    .on_hover_text(host);
+                                    );
                                 },
                             );
                             ui.with_layout(
@@ -5301,15 +5297,15 @@ pub fn render_status(ui: &mut Ui, palette: &FluentPalette, mut p: StatusViewPara
     }
 }
 
-struct LogRow<'a> {
+pub(crate) struct LogRow<'a> {
     date: &'a str,
     time: &'a str,
     /// Level: one of Tor's (err, warn, notice, info, debug), `TCP` for the panel's own
     /// messages, or a category with its own tab (GUARD, HS_DESC, QUERY, stderr).
-    level: &'a str,
+    pub(crate) level: &'a str,
     /// Kind of message shown before it (Onionoo, ControlPort, a Tor status event…).
-    kind: Option<&'a str>,
-    message: &'a str,
+    pub(crate) kind: Option<&'a str>,
+    pub(crate) message: &'a str,
 }
 
 /// Sorts a line's tag into a level: Tor's levels stay; Tor status events take their
@@ -5344,7 +5340,7 @@ fn classify_log_tag<'a>(tag: &'a str, msg: &'a str) -> (&'a str, Option<&'a str>
     ("TCP", Some(tag), msg)
 }
 
-fn parse_log_line(raw: &str) -> LogRow<'_> {
+pub(crate) fn parse_log_line(raw: &str) -> LogRow<'_> {
     let trimmed = raw.trim();
     if let Some(lb) = trimmed.find('[') {
         if let Some(rb_rel) = trimmed[lb + 1..].find(']') {
@@ -5806,7 +5802,8 @@ pub fn render_log(ui: &mut Ui, palette: &FluentPalette, mut p: LogViewParams<'_>
                             if wrap {
                                 ui.add(egui::Label::new(rt).wrap());
                             } else {
-                                ui.add(egui::Label::new(rt).truncate()).on_hover_text(texts[i].as_ref());
+                                // The label itself shows the whole text on hover when it is cut.
+                                ui.add(egui::Label::new(rt).truncate());
                             }
                         });
                     });
@@ -8170,6 +8167,74 @@ fn circuit_list_columns(avail: f32) -> [f32; 7] {
     let (bytes, streams) = (62.0, (34.0 * scale).max(28.0));
     let purpose = (usable - id - tags - cc - 2.0 * bytes - streams).max(60.0);
     [id, tags, cc, purpose, bytes, bytes, streams]
+}
+
+/// Switches off the column dividers of the next table while the pointer is over, or was
+/// pressed on, one of `covers` (what lay on top of the table in the last frame). A widget
+/// on top is not enough: egui prefers a thin divider to the wide widget covering it.
+fn cover_dividers(ui: &mut Ui, covers: &[egui::Rect]) {
+    let at = ui.input(|i| i.pointer.press_origin().or(i.pointer.latest_pos()));
+    if at.is_some_and(|p| covers.iter().any(|r| r.contains(p))) {
+        // A negative width: nothing to hit.
+        ui.style_mut().interaction.resize_grab_radius_side = -1.0;
+    }
+}
+
+#[cfg(test)]
+mod cover_dividers_tests {
+    use super::*;
+    use egui::{pos2, vec2, Event, PointerButton, Rect};
+
+    /// Drags the divider of a two-column table at height `y`; the change in column width.
+    fn dragged(y: f32) -> f32 {
+        let ctx = egui::Context::default();
+        let cover = Rect::from_min_size(pos2(0.0, 60.0), vec2(400.0, 30.0));
+        let mut width = 0.0;
+        let mut frame = |events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    ui.scope(|ui| {
+                        cover_dividers(ui, &[cover]);
+                        TableBuilder::new(ui)
+                            .resizable(true)
+                            .column(Column::initial(100.0).at_least(20.0).clip(true))
+                            .column(Column::remainder())
+                            .body(|body| {
+                                body.rows(30.0, 6, |mut row| {
+                                    row.col(|ui| width = ui.max_rect().width());
+                                    row.col(|_| {});
+                                });
+                            });
+                    });
+                    ui.interact(cover, Id::new("cover"), egui::Sense::click_and_drag());
+                });
+            });
+            width
+        };
+        frame(vec![]);
+        let before = frame(vec![]);
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let from = pos2(before + 4.0, y);
+        frame(vec![Event::PointerMoved(from)]);
+        frame(vec![]);
+        frame(vec![button(from, true)]);
+        for x in [15.0, 30.0, 40.0] {
+            frame(vec![Event::PointerMoved(from + vec2(x, 0.0))]);
+        }
+        frame(vec![button(from + vec2(40.0, 0.0), false)]);
+        frame(vec![]) - before
+    }
+
+    #[test]
+    fn a_divider_moves_beside_a_heading_but_not_on_it() {
+        assert!(dragged(130.0) > 20.0, "beside: {}", dragged(130.0));
+        assert_eq!(dragged(75.0), 0.0);
+    }
 }
 
 /// Handle (a short bar) that resizes the content above it when dragged up or down.
@@ -11861,6 +11926,8 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
         );
         ui.style_mut().interaction.selectable_labels = false;
         let spacing_x = ui.spacing().item_spacing.x;
+        let headings_id = Id::new("relay_heading_rects");
+        cover_dividers(ui, &ui.data(|d| d.get_temp::<Vec<egui::Rect>>(headings_id)).unwrap_or_default());
         let mut tb = TableBuilder::new(ui)
             .id_salt("relays_main_table_v2")
             .striped(false)
@@ -12408,6 +12475,7 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
                     }
                 });
             });
+        let mut heading_rects: Vec<egui::Rect> = Vec::new();
         // Paint group headers after Table::body returns so vertical column dividers never cut through them.
         if !pending_group_headers.is_empty() {
             // AS groups: the number columns follow the name column, sized for most names
@@ -12427,7 +12495,16 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
                 (!ws.is_empty()).then(|| ws[(ws.len() * 85 / 100).min(ws.len() - 1)])
             };
             let grp_clip = body_clip.intersect(scroll_out.inner_rect);
-            let row_right = (tbl_left + tbl_avail_w).min(scroll_out.inner_rect.right() - 2.0);
+            // A list wider than the window scrolls sideways: the headings keep to the part
+            // in sight, with their arrow and numbers.
+            let edge = ui.visuals().clip_rect_margin;
+            let tbl_left = tbl_left.max(outer_clip.left() + edge);
+            let row_right = (tbl_left + tbl_avail_w)
+                .min(scroll_out.inner_rect.right() - 2.0)
+                .min(outer_clip.right() - edge);
+            // Behind them the list goes on to the very edge.
+            let mask_right = (row_right + edge).min(scroll_out.inner_rect.right() - 2.0);
+            let half_gap = ui.spacing().item_spacing.y * 0.5 + 1.0;
             if row_right > tbl_left + 16.0 {
                 let p = ui.painter().with_clip_rect(grp_clip);
                 // Mask gaps between adjacent collapsed group headers so no column divider ticks peek out
@@ -12435,7 +12512,7 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
                     if pair[1].row_idx == pair[0].row_idx + 1 {
                         let gap_r = egui::Rect::from_min_max(
                             egui::pos2(tbl_left, pair[0].bottom - 1.0),
-                            egui::pos2(row_right, pair[1].top + 1.0),
+                            egui::pos2(mask_right, pair[1].top + 1.0),
                         );
                         p.rect_filled(gap_r, egui::CornerRadius::ZERO, palette.bg_card);
                     }
@@ -12443,7 +12520,7 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
                 for g in pending_group_headers {
                     let mask_r = egui::Rect::from_min_max(
                         egui::pos2(tbl_left, g.top - 1.5),
-                        egui::pos2(row_right, g.bottom + 1.5),
+                        egui::pos2(mask_right, g.bottom + 1.5),
                     );
                     p.rect_filled(mask_r, egui::CornerRadius::ZERO, palette.bg_card);
                     let row_r = egui::Rect::from_min_max(
@@ -12466,8 +12543,9 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
                         paint_country_flag(&p, f_rect, ccode);
                         x += 24.0;
                     }
-                    // The header sits on top of the table: it takes the pointer, so the
-                    // column dividers hidden behind it do not react, and a click toggles it.
+                    // A click toggles it; the column dividers behind it are switched off by
+                    // `cover_dividers`.
+                    heading_rects.push(row_r.expand2(egui::vec2(0.0, half_gap)).intersect(grp_clip));
                     let hdr_resp = ui.interact(row_r, Id::new(("relay_group_hdr", &g.key)), egui::Sense::click_and_drag());
                     if hdr_resp.clicked() {
                         let mut set = ui
@@ -12545,6 +12623,7 @@ pub fn render_relays(ui: &mut Ui, palette: &FluentPalette, mut p: RelaysViewPara
                 }
             }
         }
+        ui.data_mut(|d| d.insert_temp(headings_id, heading_rects));
         if next_hovered_idx != prev_hovered_idx {
             ui.ctx().data_mut(|d| d.insert_temp(hover_row_id, next_hovered_idx));
             ui.ctx().request_repaint();

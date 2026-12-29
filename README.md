@@ -28,7 +28,7 @@ Starting Tor, live traffic, circuits, and relay selection. Waiting time has been
 - **Connection diagnostics**: checks circuit building, DNS and entry relays, with manual maintenance tools.
 - **Outbound connections**: lists every network connection the program itself makes, with links to the settings that turn off the automatic ones.
 - **Data protection**: passwords, bridges and keys are stored encrypted for your Windows account; backups are always encrypted with a password you choose.
-- **Updates**: checks for new versions of Tor and of this program; program updates are not checked automatically by default, are downloaded only through Tor, and are installed only after their signatures are verified (see [docs/updates.zh-TW.md](docs/updates.zh-TW.md), in Chinese).
+- **Updates**: checks for new versions of Tor and of this program; program updates are not checked automatically by default, are downloaded only through Tor, and are installed only after their signatures are verified.
 - **Languages**: Traditional Chinese and English, chosen on the first run by the Windows display language and changeable in the settings; other languages can be added in `Data\Translations\`.
 
 ## Installation

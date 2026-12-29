@@ -581,6 +581,8 @@ pub struct NotificationsConfig {
     pub notify_on_update: bool,
     /// System notification for Tor security warnings (plaintext ports, DNS leaks).
     pub notify_on_security_warning: bool,
+    /// System notification for the other warnings Tor writes to its log.
+    pub notify_on_tor_warning: bool,
     /// Minutes before the same warning (same kind and port) may notify again.
     pub security_warning_repeat_minutes: u32,
 }
@@ -593,6 +595,7 @@ impl Default for NotificationsConfig {
             notify_on_error: true,
             notify_on_update: true,
             notify_on_security_warning: true,
+            notify_on_tor_warning: true,
             security_warning_repeat_minutes: 10,
         }
     }

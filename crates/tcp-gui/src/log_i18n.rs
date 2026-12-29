@@ -268,7 +268,7 @@ fn strip_tag(s: &str) -> &str {
 
 /// Splits off the count Tor adds to a message whose repeats it held back:
 /// `… [3 similar message(s) suppressed in last 300 seconds]`.
-fn split_repeats(msg: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_repeats(msg: &str) -> Option<(&str, &str)> {
     let at = msg.rfind(" [")?;
     let tail = &msg[at + 1..];
     (tail.contains(" similar message(s) suppressed in last ") && tail.ends_with(" seconds]")).then(|| (&msg[..at], tail))
@@ -487,6 +487,8 @@ mod tests {
              "拒絕 SOCKS 匿名連到私人位址 10.0.0.1。"),
             ("Your log may contain sensitive information - you disabled SafeLogging. Don't log unless it serves an important reason. Overwrite the log afterwards.",
              "日誌可能包含敏感資訊：已停用 SafeLogging。除非有必要，請勿記錄，並在使用後清除日誌內容。"),
+            ("We tried for 15 seconds to connect to '[scrubbed]' using exit $0123ABCD~name [abc+/] at 192.0.2.1. Retrying on a new circuit. [2 similar message(s) suppressed in last 60 seconds]",
+             "經由出口節點 $0123ABCD~name [abc+/] at 192.0.2.1 連線到「[scrubbed]」，15 秒內沒有回應，改用新的迴路重試。〔60 秒內另有 2 則相同訊息〕"),
             ("Hidden service (C:/x) with no ports configured.", "洋蔥服務（C:/x）未設定連接埠。"),
         ] {
             assert_eq!(t.translate(msg), zh);

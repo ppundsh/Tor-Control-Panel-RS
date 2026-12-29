@@ -139,7 +139,8 @@ fn tray_status_icon(status: TrayStatusKind, want: u32) -> Option<Icon> {
 /// The state and the sizes the icons outside the window are shown with.
 #[derive(Default)]
 struct ShownIcons {
-    tray: Option<(TrayStatusKind, u32)>,
+    /// The tooltip is kept as shown: it changes with the language too.
+    tray: Option<(TrayStatusKind, u32, &'static str)>,
     window: Option<(TrayStatusKind, (u32, u32))>,
     /// Setting one failed (Explorer restarting, for example): not before this time again.
     retry_at: Option<Instant>,
@@ -2845,23 +2846,45 @@ impl TcpApp {
         logs.push(formatted);
     }
 
-    /// System notification for Tor's security warnings, at most once per repeat interval
-    /// for the same warning kind and port (Tor itself warns on every connection).
-    fn maybe_notify_security_warning(&mut self, line: &str) {
-        let n = &self.cfg.general.notifications;
-        if !n.notify_on_security_warning {
-            return;
-        }
-        let Some((key, title, body)) = security_warning_of(line) else {
-            return;
-        };
-        let every = Duration::from_secs(u64::from(n.security_warning_repeat_minutes.max(1)) * 60);
+    /// System notification, at most once per repeat interval for the same `key`.
+    fn notify_limited(&mut self, key: String, title: &str, body: &str) {
+        let minutes = self.cfg.general.notifications.security_warning_repeat_minutes.max(1);
+        let every = Duration::from_secs(u64::from(minutes) * 60);
         let now = Instant::now();
-        if self.security_notified.get(&key).is_some_and(|t| now.duration_since(*t) < every) {
+        self.security_notified.retain(|_, t| now.duration_since(*t) < every);
+        if self.security_notified.contains_key(&key) {
             return;
         }
         self.security_notified.insert(key, now);
-        show_notification(&title, &body);
+        show_notification(title, body);
+    }
+
+    /// System notification for a warning in Tor's log (Tor itself warns on every connection).
+    fn maybe_notify_tor_warning(&mut self, line: &str) {
+        let n = &self.cfg.general.notifications;
+        if let Some((key, title, body)) = security_warning_of(line) {
+            if n.notify_on_security_warning {
+                self.notify_limited(key, &title, &body);
+            }
+        } else if n.notify_on_tor_warning && self.tor_proc.is_some() {
+            // Without a process this is why Tor did not start, which is notified by itself.
+            if let Some((key, body)) = tor_warning_of(line, self.cfg.general.safe_logging) {
+                self.notify_limited(key, crate::i18n::tr("app.tor_warning.title"), &body);
+            }
+        }
+    }
+
+    /// System notification for Tor traffic sent through Tor. `program`: empty when unknown.
+    fn notify_tor_over_tor(&mut self, program: &str) {
+        if !self.cfg.general.notifications.notify_on_tor_warning {
+            return;
+        }
+        let body = if program.is_empty() {
+            crate::i18n::tr("app.tor_warning.over_tor_unknown_body").to_string()
+        } else {
+            crate::trf!("app.tor_warning.over_tor_body", app = program)
+        };
+        self.notify_limited(format!("tor_over_tor:{program}"), crate::i18n::tr("app.tor_warning.title"), &body);
     }
 
     /// Records an alert from tor and, when it is new or its repeat interval has passed,
@@ -2869,7 +2892,7 @@ impl TcpApp {
     fn raise_alert(&mut self, al: crate::live_status::NewAlert) {
         use crate::live_status::{AlertGroup, AlertLevel};
         let key = al.key.clone();
-        let (title, body, level, group) = (al.title.clone(), al.body.clone(), al.level, al.group);
+        let (title, body, level, group) = (al.title.clone(), al.notification_body().to_string(), al.level, al.group);
         self.live.push(al);
         let n = &self.cfg.general.notifications;
         let wanted = match group {
@@ -2879,13 +2902,7 @@ impl TcpApp {
         if !wanted {
             return;
         }
-        let every = Duration::from_secs(u64::from(n.security_warning_repeat_minutes.max(1)) * 60);
-        let now = Instant::now();
-        if self.security_notified.get(&key).is_some_and(|t| now.duration_since(*t) < every) {
-            return;
-        }
-        self.security_notified.insert(key, now);
-        show_notification(&title, &body);
+        self.notify_limited(key, &title, &body);
     }
 
     /// Publishes a temporary onion service on this control connection.
@@ -5570,7 +5587,10 @@ impl TcpApp {
             {
                 self.server_reachability = Some(Err(line.clone()));
             }
-            self.maybe_notify_security_warning(&line);
+            self.maybe_notify_tor_warning(&line);
+            if let Some(port) = tor_over_tor_port(&line) {
+                self.refused_sources.on_warning(port, Instant::now());
+            }
             if line.contains("Bootstrapped 100%") {
                 self.tor_state = TorProcessState::Running;
                 self.probe_public_ip_from_tor();
@@ -5610,6 +5630,7 @@ impl TcpApp {
         let mut ctrl_disconnected = false;
         let mut refresh_on_bootstrap = false;
         let mut live_logs: Vec<String> = Vec::new();
+        let mut over_tor: Vec<String> = Vec::new();
         let mut live_alerts: Vec<crate::live_status::NewAlert> = Vec::new();
         let mut ctrl_events = Vec::new();
         if let Some(rx) = &mut self.ctrl_event_rx {
@@ -5712,6 +5733,7 @@ impl TcpApp {
                     }
                     ControlEvent::Stream(mut s) => {
                         let refused = tcp_core::control::is_tor_over_tor_refusal(&s);
+                        let refused_port = s.target.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok());
                         let masked_target = tcp_core::sanitize::mask_target(&s.target);
                         Self::redact_in_place(&mut s.target, masked_target);
                         let masked_user = tcp_core::sanitize::mask_socks_username(&s.socks_username);
@@ -5732,7 +5754,9 @@ impl TcpApp {
                         }
                         if refused {
                             let program = crate::views::monitor::program_label(&s.source_app);
-                            live_logs.extend(self.refused_sources.log_line(&program, &s.source_addr, Instant::now()));
+                            let port = refused_port.unwrap_or(0);
+                            live_logs.push(self.refused_sources.on_refused(port, &program, &s.source_addr, Instant::now()));
+                            over_tor.push(program);
                         }
                         if s.status == "CLOSED" || s.status == "FAILED" {
                             self.stream_closed_at
@@ -5865,8 +5889,16 @@ impl TcpApp {
         if self.stream_closed_at.is_empty() && self.stream_closed_at.capacity() > 0 {
             self.stream_closed_at.shrink_to_fit();
         }
+        let overdue = self.refused_sources.overdue(Instant::now());
+        if !overdue.is_empty() {
+            live_logs.extend(overdue);
+            over_tor.push(String::new());
+        }
         for line in live_logs {
             self.push_log(line);
+        }
+        for program in over_tor {
+            self.notify_tor_over_tor(&program);
         }
         for al in live_alerts {
             self.raise_alert(al);
@@ -6600,10 +6632,12 @@ impl TcpApp {
         let status = TrayStatusKind::from_state(&self.tor_state, self.health.dormant == Some(true));
         let mut failed = false;
         if let Some(tray) = &self.tray_icon {
-            let want = (status, crate::platform::window::tray_icon_size());
+            let want = (status, crate::platform::window::tray_icon_size(), status.tooltip());
             if self.shown_icons.tray != Some(want) {
+                // Unknown until all of it is set: one part may succeed without the other.
+                self.shown_icons.tray = None;
                 let set = tray_status_icon(status, want.1).is_some_and(|icon| tray.set_icon(Some(icon)).is_ok())
-                    && tray.set_tooltip(Some(status.tooltip())).is_ok();
+                    && tray.set_tooltip(Some(want.2)).is_ok();
                 if set {
                     self.shown_icons.tray = Some(want);
                 }
@@ -6615,6 +6649,7 @@ impl TcpApp {
         if hwnd != 0 {
             let want = (status, crate::platform::window::window_icon_sizes(hwnd));
             if self.shown_icons.window != Some(want) {
+                self.shown_icons.window = None;
                 let (small, big) = want.1;
                 let set = status_icon(status, small)
                     .zip(status_icon(status, big))
@@ -6756,8 +6791,7 @@ impl TcpApp {
                         egui::RichText::new(format!("● {st_txt}")).size(12.0).color(dot_col),
                     )
                     .truncate(),
-                )
-                .on_hover_text(st_txt);
+                );
             }
         });
         if collapsed {
@@ -7476,7 +7510,19 @@ impl eframe::App for TcpApp {
                         if grip.drag_started_by(egui::PointerButton::Primary) {
                             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                         }
-                        if grip.double_clicked() {
+                        if narrow {
+                            // The icon is a button: to the overview, and from there to the bookmarks.
+                            let (to, name) = if self.active_page == NavPage::Status {
+                                (NavPage::Bookmarks, crate::i18n::tr("bookmarks.nav"))
+                            } else {
+                                (NavPage::Status, t.status)
+                            };
+                            if grip.clicked() {
+                                self.active_page = to;
+                                ctx.request_repaint();
+                            }
+                            grip.on_hover_text(name);
+                        } else if grip.double_clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
                         }
                     }
@@ -9712,6 +9758,89 @@ fn security_warning_of(line: &str) -> Option<(String, String, String)> {
         ));
     }
     None
+}
+
+/// The destination port of Tor's warning about Tor traffic sent through Tor.
+fn tor_over_tor_port(line: &str) -> Option<u16> {
+    let rest = line.split_once("Not attempting connection to ")?.1;
+    let (target, _) = rest.split_once(" because the network would reject it")?;
+    target.rsplit_once(':')?.1.parse().ok()
+}
+
+/// Warnings that have a notification of their own (status events, Tor over Tor).
+const NOTIFIED_OTHERWISE: &[&str] = &[
+    "because the network would reject it",
+    "with skewed time (",
+    "Our clock is ",
+    "Failing because we have ",
+    "Please upgrade! This version of Tor",
+    "malformed hostname",
+    "invalid hostname",
+    "\".exit\" notation is disabled",
+    ".exit'. Refusing.",
+    "Socks version ",
+    "confirm reachability for its ORPort",
+    "http status 400 (",
+    "hijacking DNS failures",
+    "nameservers have failed",
+];
+
+/// Whether a word of a Tor message may be an address other than this computer's.
+fn may_be_address(word: &str) -> bool {
+    let w = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let local = w.starts_with("127.0.0.1") || w.starts_with("localhost");
+    !local && (w.contains('.') || w.matches(':').count() > 1)
+}
+
+/// Any other warning of Tor worth a system notification: `(dedup key, body)`. Windows
+/// keeps notifications, so one that may name a destination only refers to the log.
+fn tor_warning_of(line: &str, safe_logging: bool) -> Option<(String, String)> {
+    let row = crate::views::monitor::parse_log_line(line);
+    if row.level != "warn" || row.kind.is_some() || NOTIFIED_OTHERWISE.iter().any(|t| row.message.contains(t)) {
+        return None;
+    }
+    let text = crate::log_i18n::split_repeats(row.message).map_or(row.message, |(text, _)| text);
+    // The same warning about another port, address or relay is the same warning.
+    let key: Vec<&str> = text
+        .split_whitespace()
+        .filter(|w| !may_be_address(w) && !w.contains('$') && !w.bytes().any(|b| b.is_ascii_digit()))
+        .collect();
+    let body = if safe_logging && !text.split_whitespace().any(may_be_address) {
+        crate::log_i18n::translate(text).chars().take(200).collect()
+    } else {
+        crate::i18n::tr("app.tor_warning.see_log").to_string()
+    };
+    Some((format!("tor:{}", key.join(" ")), body))
+}
+
+#[cfg(test)]
+mod tor_warning_tests {
+    use super::*;
+
+    #[test]
+    fn a_warning_notifies_once_per_kind_and_never_names_a_destination() {
+        let warn = |text: &str| format!("Dec 28 04:07:39.000 [warn] {text}");
+        let (a, body) = tor_warning_of(&warn("Rejecting request for port 25 [scrubbed]."), true).unwrap();
+        assert!(body.contains("25"), "{body}");
+        let again = "Rejecting request for port 9001 [scrubbed]. [3 similar message(s) suppressed in last 300 seconds]";
+        assert_eq!(tor_warning_of(&warn(again), true).unwrap().0, a);
+        for (text, safe) in [
+            ("Cannot reach example.com:443.", true),
+            ("Cannot reach '[2001:db8::1]:443'.", true),
+            ("Cannot reach secret", false),
+        ] {
+            let (_, body) = tor_warning_of(&warn(text), safe).unwrap();
+            assert_eq!(body, crate::i18n::tr("app.tor_warning.see_log"), "{text}");
+        }
+        // These have their own notification, or are no warning.
+        let over_tor = warn("Not attempting connection to [scrubbed]:9001 because the network would reject it. Are you");
+        assert_eq!(tor_warning_of(&over_tor, true), None);
+        assert_eq!(tor_over_tor_port(&over_tor), Some(9001));
+        assert_eq!(tor_warning_of("Dec 28 04:07:39.000 [notice] Bootstrapped 5%", true), None);
+        for odd in ["", "[warn]", "[warn] :", "Not attempting connection to  because the network would reject it"] {
+            let _ = (tor_warning_of(odd, true), tor_over_tor_port(odd));
+        }
+    }
 }
 
 /// Reads `public_ip_cache.json`: `{"ip": "1.2.3.4", "at": unix}`.

@@ -4,3 +4,6 @@ CLAUDE.md
 .claude/
 docs/design/
 prototype/
+# Internal notes on the interface and the release process
+docs/ui-design.zh-TW.md
+docs/updates.zh-TW.md

@@ -3375,7 +3375,7 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "tcp-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -3403,7 +3403,7 @@ dependencies = [
 
 [[package]]
 name = "tcp-gui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "eframe",
  "egui",
@@ -3425,7 +3425,7 @@ dependencies = [
 
 [[package]]
 name = "tcp-win32"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "tcp-core",
  "thiserror 2.0.21",

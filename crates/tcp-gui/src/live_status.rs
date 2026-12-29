@@ -2,30 +2,59 @@
 //! network liveness, guard changes and the relay's own state (server mode).
 
 
-/// A program is named again for refused connections only after this long.
-const REFUSED_REPEAT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long a warning waits for its refused connection to be reported, and the other way round.
+const REFUSED_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Programs named lately for sending Tor traffic through Tor.
+/// Pairs Tor's warnings about Tor traffic sent through Tor with the refused connections
+/// the control port reports, so every warning gets a line about its source. Both carry
+/// the destination port; which one arrives first is open.
 #[derive(Default)]
-pub struct RefusedSources(std::collections::HashMap<String, std::time::Instant>);
+pub struct RefusedSources {
+    warned: Vec<(u16, std::time::Instant)>,
+    reported: Vec<(u16, std::time::Instant)>,
+}
+
+fn take_port(list: &mut Vec<(u16, std::time::Instant)>, port: u16) -> bool {
+    let at = list.iter().position(|(p, _)| *p == port);
+    at.map(|i| list.remove(i)).is_some()
+}
 
 impl RefusedSources {
-    /// Log line naming the program behind a refused connection; none when the same
-    /// program was named a moment ago. `program`: its shown name, empty when
-    /// unknown; `addr`: the application's end of the connection.
-    pub fn log_line(&mut self, program: &str, addr: &str, now: std::time::Instant) -> Option<String> {
-        self.0.retain(|_, at| now.saturating_duration_since(*at) < REFUSED_REPEAT);
-        if self.0.contains_key(program) {
-            return None;
+    /// Tor wrote its warning about a connection to `port`.
+    pub fn on_warning(&mut self, port: u16, now: std::time::Instant) {
+        self.reported.retain(|(_, at)| now.saturating_duration_since(*at) < REFUSED_WAIT);
+        if !take_port(&mut self.reported, port) {
+            self.warned.push((port, now));
         }
-        self.0.insert(program.to_string(), now);
+    }
+
+    /// Log line for a refused connection. `program`: its shown name, empty when unknown;
+    /// `addr`: the application's end of the connection.
+    pub fn on_refused(&mut self, port: u16, program: &str, addr: &str, now: std::time::Instant) -> String {
+        self.reported.retain(|(_, at)| now.saturating_duration_since(*at) < REFUSED_WAIT);
+        if !take_port(&mut self.warned, port) {
+            self.reported.push((port, now));
+        }
         let text = if program.is_empty() {
-            crate::trf!("log.tor_over_tor.unknown", addr = addr)
+            crate::trf!("log.tor_over_tor.unknown", port = port, addr = addr)
         } else {
-            crate::trf!("log.tor_over_tor.source", app = program, addr = addr)
+            crate::trf!("log.tor_over_tor.source", port = port, app = program, addr = addr)
         };
         // Shown with the level of Tor's own warning, so both pass the same filter.
-        Some(format!("[warn] {text}"))
+        format!("[warn] {text}")
+    }
+
+    /// Lines for the warnings whose connection was never reported.
+    pub fn overdue(&mut self, now: std::time::Instant) -> Vec<String> {
+        let mut out = Vec::new();
+        self.warned.retain(|(port, at)| {
+            let wait = now.saturating_duration_since(*at) < REFUSED_WAIT;
+            if !wait {
+                out.push(format!("[warn] {}", crate::trf!("log.tor_over_tor.not_reported", port = port)));
+            }
+            wait
+        });
+        out
     }
 }
 
@@ -98,6 +127,18 @@ pub struct NewAlert {
     pub group: AlertGroup,
     pub title: String,
     pub body: String,
+}
+
+impl NewAlert {
+    /// The text of its system notification. Windows keeps notifications, so it does not
+    /// name the destination of a connection as the alert in the window does.
+    pub fn notification_body(&self) -> &str {
+        if self.key == "socks_bad_host" {
+            crate::i18n::tr("live.socks_bad_host_notice")
+        } else {
+            &self.body
+        }
+    }
 }
 
 impl TorLiveStatus {
@@ -302,24 +343,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_refused_program_is_not_named_again_at_once() {
+    fn every_refusal_warning_gets_one_line_about_its_source() {
         use std::time::{Duration, Instant};
         let (mut r, t0) = (RefusedSources::default(), Instant::now());
-        let line = r.log_line("a.exe", "127.0.0.1:5000", t0).unwrap();
-        assert!(line.starts_with("[warn] ") && line.contains("a.exe") && line.contains("127.0.0.1:5000"), "{line}");
-        assert_eq!(r.log_line("a.exe", "127.0.0.1:5001", t0 + Duration::from_secs(29)), None);
-        // A program that tries again every minute is named every time, also when the
-        // events arrive a little less than a minute apart.
-        assert!(r.log_line("a.exe", "127.0.0.1:5001", t0 + Duration::from_millis(59_970)).is_some());
-        // Another program, and one that is not known, have a line of their own.
-        assert!(r.log_line("b.exe", "127.0.0.1:5002", t0).is_some());
-        let unknown = r.log_line("", "127.0.0.1:5003", t0).unwrap();
+        // Warning first, then the report; the same program again at once.
+        for _ in 0..2 {
+            r.on_warning(9001, t0);
+            let line = r.on_refused(9001, "a.exe", "127.0.0.1:5000", t0);
+            assert!(line.starts_with("[warn] ") && line.contains("a.exe") && line.contains("127.0.0.1:5000"), "{line}");
+        }
+        // Report first.
+        let unknown = r.on_refused(443, "", "127.0.0.1:5003", t0);
         assert!(unknown.contains("127.0.0.1:5003") && !unknown.contains('{'), "{unknown}");
-        assert!(r.log_line("a.exe", "127.0.0.1:5004", t0 + Duration::from_secs(120)).is_some());
+        r.on_warning(443, t0);
+        assert!(r.overdue(t0 + Duration::from_secs(60)).is_empty());
+        // Never reported: said once, after a moment.
+        r.on_warning(9001, t0);
+        r.on_refused(443, "a.exe", "127.0.0.1:5004", t0);
+        assert!(r.overdue(t0 + Duration::from_secs(1)).is_empty());
+        let late = r.overdue(t0 + Duration::from_secs(4));
+        assert!(late.len() == 1 && late[0].starts_with("[warn] ") && late[0].contains("9001"), "{late:?}");
+        assert!(r.overdue(t0 + Duration::from_secs(60)).is_empty());
     }
 
     fn a(k: &str, v: &str) -> (String, String) {
         (k.to_string(), v.to_string())
+    }
+
+    #[test]
+    fn a_notification_does_not_name_an_invalid_host() {
+        let al = TorLiveStatus::default().on_status("CLIENT", "WARN", "SOCKS_BAD_HOSTNAME", &[a("HOSTNAME", "secret host")]).unwrap();
+        assert!(al.body.contains("secret host"));
+        assert!(!al.notification_body().contains("secret") && !al.notification_body().is_empty());
     }
 
     #[test]

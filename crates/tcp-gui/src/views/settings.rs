@@ -3189,7 +3189,15 @@ fn render_general(
             crate::i18n::tr("settings.notifications.security_warnings"),
         )
         .help(crate::i18n::tr("settings.notifications.security_warnings_hint"));
-        ui.add_enabled_ui(cfg.general.notifications.notify_on_security_warning, |ui| {
+        fluent_setting_toggle_row(
+            ui,
+            palette,
+            &mut cfg.general.notifications.notify_on_tor_warning,
+            crate::i18n::tr("settings.notifications.tor_warnings"),
+        )
+        .help(crate::i18n::tr("settings.notifications.tor_warnings_hint"));
+        let repeats = cfg.general.notifications.notify_on_security_warning || cfg.general.notifications.notify_on_tor_warning;
+        ui.add_enabled_ui(repeats, |ui| {
             ui.horizontal(|ui| {
                 row_label(ui, palette, crate::i18n::tr("settings.notifications.repeat_after"));
                 let opts: Vec<(u32, String)> = [1u32, 5, 10, 30, 60, 240]
@@ -7483,8 +7491,7 @@ fn hs_client_auth_row(
                                                 RichText::new(&key).monospace().size(11.5).color(palette.text_secondary),
                                             )
                                             .truncate(),
-                                        )
-                                        .on_hover_text(key);
+                                        );
                                     },
                                 );
                             })
